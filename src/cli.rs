@@ -2,8 +2,8 @@ use std::{ffi::OsString, path::PathBuf};
 
 pub(crate) const USAGE: &str = "\
 Usage:
-  mdedit             Open a blank draft (first save goes to the current folder)
-  mdedit PATH...     Edit each PATH, creating it on first save if it does not exist
+  mdedit [PATH...]   Edit each PATH, creating it on first save if it does not exist;
+                     with no PATH, a blank draft whose first save goes to this folder
   mdedit DIR         Open the file picker on DIR (first save of the draft goes there)
   mdedit --view PATH...
                      Open each PATH read-only with live reload
@@ -15,7 +15,10 @@ Usage:
   mdedit -V, --version
 
 Keys: Ctrl+S save, F2/Ctrl+O save as, F3/Ctrl+P layout, F6/Ctrl+T focus,
-      Ctrl+F find, Ctrl+L reload, Ctrl+Q quit, Ctrl+G help.
+      Ctrl+N navigate, Ctrl+B files, ] [ changes, Ctrl+F find,
+      Ctrl+L reload, Ctrl+Q quit, Ctrl+G help.
+
+Config: ~/.config/mdedit/config.toml (or $XDG_CONFIG_HOME/mdedit/config.toml).
 
 Note: saves replace the file atomically, which breaks hard links to it
 and drops extended attributes.";

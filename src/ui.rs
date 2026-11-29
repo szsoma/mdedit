@@ -40,19 +40,28 @@ const HELP: &[(&str, &str)] = &[
         "F5 · Ctrl+N",
         "Navigator, or follow the link under the cursor",
     ),
-    ("F4 · Ctrl+B", "Open a file from the workspace"),
+    ("F4 · Ctrl+B", "File picker (typing filters, Enter opens)"),
+    ("] [", "Next / previous change (preview focus, --view)"),
     ("Ctrl+L", "Reload from disk"),
     ("Ctrl+Q", "Quit"),
     ("Esc", "Dismiss prompt"),
     ("↑↓ PgUp PgDn Home End", "Scroll the preview when focused"),
     (
+        "Navigator: Tab ↑↓ Enter",
+        "Switch tab · select · jump; typing filters",
+    ),
+    (
+        "Navigator: Space/x · d",
+        "Tick a task · mark all changes seen",
+    ),
+    (
         "--view: j k b Space g G",
         "Scroll; G follows the end of the file",
     ),
-    ("--view: o · t", "Navigator (Outline · Tasks)"),
-    ("--view: f", "File picker"),
-    ("Navigator Tasks: Space/x", "Tick a box"),
-    ("--view: ] [ · c", "Next / previous change · Changes tab"),
+    (
+        "--view: o t c · f",
+        "Outline · Tasks · Changes · File picker",
+    ),
     ("--view: q · Esc", "Quit the viewer"),
 ];
 
@@ -559,7 +568,7 @@ fn draw_footer(frame: &mut Frame<'_>, area: Rect, app: &App, preview: &Preview, 
         Line::from(format!(" {}%{follow}{tasks}", preview.percent()))
     };
     let hints = if app.read_only() {
-        "q quit · G follow · f files · o outline · ^G help "
+        "q quit · G follow · o outline · f files · ^G help "
     } else {
         "^S save · ^O save as · ^P layout · ^B files · ^N navigate · ^F find · ^G help · ^Q quit "
     };
@@ -1227,6 +1236,21 @@ mod tests {
         t.app.open_path(&root.join("a.md"))?;
         t.draw();
         assert_eq!(t.preview.offset, a_offset);
+        Ok(())
+    }
+
+    #[test]
+    fn help_lists_v2_keys() -> R {
+        let (_g, root) = fixture()?;
+        let mut t = T::new(&root, None, false, None, 100, 40);
+        t.send(Event::Key(KeyEvent::new(
+            KeyCode::Char('g'),
+            KeyModifiers::CONTROL,
+        )));
+        let text = screen(t.draw());
+        for needle in ["Ctrl+N", "Ctrl+B", "Space/x", "] ["] {
+            assert!(text.contains(needle), "{needle} missing:\n{text}");
+        }
         Ok(())
     }
 }
