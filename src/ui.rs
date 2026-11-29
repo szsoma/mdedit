@@ -1,0 +1,820 @@
+//! Terminal lifecycle, the polling event loop, and drawing.
+
+use std::{
+    borrow::Cow,
+    io::{self, stdout},
+    path::{Path, PathBuf},
+    time::{Duration, Instant},
+};
+
+use ratatui::{
+    Frame,
+    crossterm::{
+        event::{self, DisableBracketedPaste, EnableBracketedPaste},
+        execute,
+    },
+    layout::{Constraint, Layout as Split, Position, Rect},
+    style::{Color, Style, Stylize},
+    text::{Line, Span, Text},
+    widgets::{Block, BorderType, Clear, Paragraph, Wrap},
+};
+
+use crate::{
+    app::{App, ConfirmKind, Focus, Layout, LineField, PreviewScroll, Prompt},
+    document::{DiskState, abbreviate},
+};
+
+const HELP: &[(&str, &str)] = &[
+    ("Ctrl+S", "Save"),
+    ("F2 · Ctrl+O", "Save As"),
+    ("F3 · Ctrl+P", "Cycle Edit / Split / Preview"),
+    ("F6 · Ctrl+T", "Switch focus in Split"),
+    ("Ctrl+Z / Ctrl+Y", "Undo / Redo"),
+    ("Ctrl+C / Ctrl+X", "Copy / Cut to the macOS clipboard"),
+    ("Cmd+V", "Paste"),
+    ("Ctrl+F", "Find (Enter next, Shift+Enter previous)"),
+    ("Ctrl+L", "Reload from disk"),
+    ("Ctrl+Q", "Quit"),
+    ("Esc", "Dismiss prompt"),
+    ("↑↓ PgUp PgDn Home End", "Scroll the preview when focused"),
+    (
+        "--view: j k b Space g G",
+        "Scroll; G follows the end of the file",
+    ),
+    ("--view: q · Esc", "Quit the viewer"),
+];
+
+/// A renderer-internal code-fence marker reserved for preview rendering.
+const CODE_FENCE_MARKER: &str = "\u{E000}";
+
+/// The preview's small visual vocabulary for Markdown source code.
+///
+/// Fenced code is intentionally rendered as a single consistent terminal block.
+/// A basic command preview should not depend on a syntax highlighter recognizing
+/// the fence language.
+#[derive(Clone, Copy, Debug)]
+struct PreviewStyle;
+
+impl tui_markdown::StyleSheet for PreviewStyle {
+    fn code(&self) -> Style {
+        Style::new().fg(Color::LightGreen).bg(Color::Black)
+    }
+
+    fn code_block_fence(&self) -> &str {
+        CODE_FENCE_MARKER
+    }
+}
+
+/// Cached rendered Markdown plus the preview viewport.
+struct Preview {
+    home: Option<PathBuf>,
+    source: Option<String>,
+    width: u16,
+    text: Text<'static>,
+    offset: usize,
+    max_offset: usize,
+}
+
+impl Preview {
+    fn new(home: Option<PathBuf>) -> Self {
+        Self {
+            home,
+            source: None,
+            width: 0,
+            text: Text::default(),
+            offset: 0,
+            max_offset: 0,
+        }
+    }
+
+    fn refresh(&mut self, source: &str, width: u16) {
+        if self.width == width && self.source.as_deref() == Some(source) {
+            return;
+        }
+        let options = tui_markdown::Options::new(PreviewStyle).table_width(width);
+        self.text = decorate_code_blocks(
+            owned_text(tui_markdown::from_str_with_options(source, &options)),
+            width,
+        );
+        self.source = Some(source.to_owned());
+        self.width = width;
+    }
+
+    fn percent(&self) -> usize {
+        if self.max_offset == 0 {
+            100
+        } else {
+            self.offset * 100 / self.max_offset
+        }
+    }
+}
+
+fn owned_text(text: Text<'_>) -> Text<'static> {
+    Text {
+        alignment: text.alignment,
+        style: text.style,
+        lines: text
+            .lines
+            .into_iter()
+            .map(|line| Line {
+                style: line.style,
+                alignment: line.alignment,
+                spans: line
+                    .spans
+                    .into_iter()
+                    .map(|span| Span {
+                        style: span.style,
+                        content: Cow::Owned(span.content.into_owned()),
+                    })
+                    .collect(),
+            })
+            .collect(),
+    }
+}
+
+/// Render fenced code as a padded terminal panel that spans the preview width.
+///
+/// `tui-markdown` retains fence lines in its output. The private marker lets us
+/// distinguish those generated lines from literal text in the source document.
+/// The opening fence becomes a label row (the fence language, if any), the
+/// closing fence becomes bottom padding, and blank lines just before the closing
+/// fence are dropped so the panel hugs its content.
+fn decorate_code_blocks(text: Text<'static>, width: u16) -> Text<'static> {
+    let width = usize::from(width);
+    let mut lines = Vec::with_capacity(text.lines.len());
+    let mut code: Option<Vec<Line<'static>>> = None;
+
+    for mut line in text.lines {
+        let rendered = line
+            .spans
+            .iter()
+            .map(|span| span.content.as_ref())
+            .collect::<String>();
+        if let Some(language) = rendered.strip_prefix(CODE_FENCE_MARKER) {
+            match code.take() {
+                None => {
+                    let label = Line::from(Span::styled(
+                        format!(" {}", language.trim()),
+                        Style::new().fg(Color::DarkGray),
+                    ));
+                    lines.push(code_panel_line(label, width));
+                    code = Some(Vec::new());
+                }
+                Some(mut body) => {
+                    while body.last().is_some_and(|l| l.width() == 0) {
+                        body.pop();
+                    }
+                    lines.extend(body.into_iter().map(|l| code_body_line(l, width)));
+                    lines.push(code_panel_line(Line::default(), width));
+                }
+            }
+            continue;
+        }
+
+        match &mut code {
+            Some(body) => {
+                line.style = Style::default();
+                body.push(line);
+            }
+            None => lines.push(line),
+        }
+    }
+    // An unclosed fence still renders as a panel.
+    if let Some(body) = code {
+        lines.extend(body.into_iter().map(|l| code_body_line(l, width)));
+    }
+
+    Text { lines, ..text }
+}
+
+/// Indent a line of code by one column inside the panel.
+fn code_body_line(mut line: Line<'static>, width: usize) -> Line<'static> {
+    line.spans.insert(0, Span::raw(" "));
+    code_panel_line(line, width)
+}
+
+/// Paint a code line onto the panel and pad it to the full preview width.
+fn code_panel_line(mut line: Line<'static>, width: usize) -> Line<'static> {
+    for span in &mut line.spans {
+        span.style = code_panel_style(span.style.fg.is_none()).patch(span.style);
+        span.style.bg = Some(Color::Black);
+    }
+    let used = line.width();
+    if used < width {
+        line.spans.push(Span::styled(
+            " ".repeat(width - used),
+            Style::new().bg(Color::Black),
+        ));
+    }
+    line.style = Style::new().bg(Color::Black);
+    line
+}
+
+fn code_panel_style(needs_foreground: bool) -> Style {
+    let style = Style::new().bg(Color::Black);
+    if needs_foreground {
+        style.fg(Color::LightGreen)
+    } else {
+        style
+    }
+}
+
+// ----- terminal lifecycle -----
+
+fn restore_terminal() {
+    let _ = execute!(stdout(), DisableBracketedPaste);
+    ratatui::restore();
+}
+
+/// (B5) Restore the terminal before the default hook prints the panic message.
+fn install_panic_hook() {
+    let previous = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        restore_terminal();
+        previous(info);
+    }));
+}
+
+pub(crate) fn run(mut app: App, home: Option<PathBuf>) -> io::Result<()> {
+    install_panic_hook();
+    let mut terminal = ratatui::try_init()?;
+    if let Err(e) = execute!(stdout(), EnableBracketedPaste) {
+        restore_terminal();
+        return Err(e);
+    }
+    let result = event_loop(&mut terminal, &mut app, home);
+    restore_terminal();
+    result
+}
+
+fn event_loop(
+    terminal: &mut ratatui::DefaultTerminal,
+    app: &mut App,
+    home: Option<PathBuf>,
+) -> io::Result<()> {
+    #[cfg(debug_assertions)]
+    if std::env::var_os("MDEDIT_TEST_PANIC").is_some() {
+        panic!("MDEDIT_TEST_PANIC is set; testing terminal restoration");
+    }
+    let mut preview = Preview::new(home.clone());
+    loop {
+        terminal.draw(|frame| draw(frame, app, &mut preview))?;
+        if app.should_exit() {
+            return Ok(());
+        }
+        // (B13) Poll so the file watcher runs, then drain queued events before redrawing.
+        if event::poll(Duration::from_millis(250))? {
+            loop {
+                let event = event::read()?;
+                let columns = terminal.size()?.width;
+                app.handle_event(event, columns, home.as_deref());
+                if app.should_exit() || !event::poll(Duration::ZERO)? {
+                    break;
+                }
+            }
+        }
+        app.tick(Instant::now());
+        if app.should_exit() {
+            return Ok(());
+        }
+    }
+}
+
+// ----- drawing -----
+
+fn pane_block(title: &str, focused: bool, highlight: bool) -> Block<'static> {
+    let block = Block::bordered()
+        .border_type(BorderType::Rounded)
+        .title(format!(" {title} "));
+    if highlight && focused {
+        block.border_style(Style::new().fg(Color::Cyan))
+    } else {
+        block.border_style(Style::new().fg(Color::DarkGray))
+    }
+}
+
+fn draw(frame: &mut Frame<'_>, app: &mut App, preview: &mut Preview) {
+    let [header, body, footer] = Split::vertical([
+        Constraint::Length(1),
+        Constraint::Min(1),
+        Constraint::Length(1),
+    ])
+    .areas(frame.area());
+
+    let source = app.source();
+    let focus = app.focus();
+    let split = app.layout() == Layout::Split;
+    let (source_area, preview_area) = match app.layout() {
+        Layout::Edit => (Some(body), None),
+        Layout::Preview => (None, Some(body)),
+        Layout::Split => {
+            let [left, right] = Split::horizontal([Constraint::Percentage(50); 2]).areas(body);
+            (Some(left), Some(right))
+        }
+    };
+
+    draw_header(frame, header, app);
+    if let Some(area) = source_area {
+        let block = pane_block("Source", focus == Focus::Source, split);
+        let inner = block.inner(area);
+        frame.render_widget(block, area);
+        frame.render_widget(&app.editor, inner);
+    }
+    let scrolls: Vec<PreviewScroll> = std::iter::from_fn(|| app.take_preview_scroll()).collect();
+    if let Some(area) = preview_area {
+        let block = pane_block("Preview", focus == Focus::Preview, split);
+        let inner = block.inner(area);
+        frame.render_widget(block, area);
+        draw_preview(frame, inner, app, preview, &source, &scrolls);
+    }
+    draw_footer(frame, footer, app, preview, &source);
+    if let Some(prompt) = app.prompt() {
+        draw_prompt(frame, prompt, preview.home.as_deref());
+    }
+}
+
+fn draw_preview(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    app: &App,
+    preview: &mut Preview,
+    source: &str,
+    scrolls: &[PreviewScroll],
+) {
+    preview.refresh(source, area.width);
+    let paragraph = Paragraph::new(preview.text.clone()).wrap(Wrap { trim: false });
+    let rows = paragraph.line_count(area.width);
+    let height = area.height as usize;
+    preview.max_offset = rows.saturating_sub(height);
+    let page = height.saturating_sub(1).max(1);
+
+    if app.focus() == Focus::Preview {
+        for intent in scrolls {
+            preview.offset = match intent {
+                PreviewScroll::Up => preview.offset.saturating_sub(1),
+                PreviewScroll::Down => preview.offset + 1,
+                PreviewScroll::PageUp => preview.offset.saturating_sub(page),
+                PreviewScroll::PageDown => preview.offset + page,
+                PreviewScroll::Top => 0,
+                PreviewScroll::Bottom => preview.max_offset,
+            };
+        }
+        if app.follow() {
+            preview.offset = preview.max_offset;
+        }
+    } else if app.layout() == Layout::Split {
+        // (VX-06) Keep the rendered text near the cursor in view.
+        let lines = app.editor.lines().len().max(1);
+        let row = app.editor.cursor().0;
+        let target = row * rows / lines;
+        preview.offset = target.saturating_sub(height / 2);
+    }
+    preview.offset = preview.offset.min(preview.max_offset);
+    let offset = u16::try_from(preview.offset).unwrap_or(u16::MAX);
+    frame.render_widget(paragraph.scroll((offset, 0)), area);
+}
+
+fn draw_header(frame: &mut Frame<'_>, area: Rect, app: &App) {
+    let name = app
+        .document
+        .display_path()
+        .unwrap_or_else(|| "Untitled".into());
+    let mut spans = vec![
+        Span::raw(" mdedit ").reversed(),
+        Span::raw(" "),
+        Span::raw(name).bold(),
+    ];
+    if app.is_dirty() {
+        spans.push(Span::raw(" ●").fg(Color::Yellow));
+    }
+    match app.disk_badge() {
+        Some(DiskState::Changed) => spans.push(
+            Span::raw("  [changed on disk]")
+                .fg(Color::Black)
+                .bg(Color::Yellow),
+        ),
+        Some(DiskState::Missing) => spans.push(
+            Span::raw("  [deleted on disk]")
+                .fg(Color::White)
+                .bg(Color::Red),
+        ),
+        _ => {}
+    }
+    if app.read_only() {
+        spans.push(Span::raw("  read-only").fg(Color::DarkGray));
+    }
+    let layout = match app.layout() {
+        Layout::Edit => "Edit",
+        Layout::Split => "Split",
+        Layout::Preview => "Preview",
+    };
+    frame.render_widget(Line::from(spans), area);
+    frame.render_widget(
+        Line::from(format!("{layout} "))
+            .right_aligned()
+            .fg(Color::DarkGray),
+        area,
+    );
+}
+
+fn draw_footer(frame: &mut Frame<'_>, area: Rect, app: &App, preview: &Preview, source: &str) {
+    let left = if let Some(status) = app.status() {
+        let style = if status.error {
+            Style::new().fg(Color::Red).bold()
+        } else {
+            Style::new().fg(Color::Green)
+        };
+        Line::from(Span::styled(format!(" {}", status.text), style))
+    } else if app.focus() == Focus::Source {
+        let cursor = app.editor.cursor();
+        let words = source.split_whitespace().count();
+        Line::from(format!(
+            " Ln {}, Col {} · {words} words",
+            cursor.0 + 1,
+            cursor.1 + 1
+        ))
+    } else {
+        let follow = if app.follow() { " · following" } else { "" };
+        Line::from(format!(" {}%{follow}", preview.percent()))
+    };
+    let hints = if app.read_only() {
+        "q quit · G follow · ^G help "
+    } else {
+        "^S save · ^O save as · ^P layout · ^F find · ^G help · ^Q quit "
+    };
+    frame.render_widget(left, area);
+    if area.width as usize > hints.chars().count() + 40 {
+        frame.render_widget(Line::from(hints).right_aligned().fg(Color::DarkGray), area);
+    }
+}
+
+fn centered(area: Rect, width: u16, height: u16) -> Rect {
+    let width = width.min(area.width);
+    let height = height.min(area.height);
+    Rect {
+        x: area.x + (area.width - width) / 2,
+        y: area.y + (area.height - height) / 2,
+        width,
+        height,
+    }
+}
+
+fn field_line<'a>(label: &'a str, field: &'a LineField) -> Line<'a> {
+    Line::from(vec![
+        Span::raw(label).fg(Color::DarkGray),
+        Span::raw(field.text.as_str()),
+    ])
+}
+
+/// A prompt's title, body lines, and the field that owns the cursor (label, field, row).
+type PromptView<'a> = (
+    &'a str,
+    Vec<Line<'a>>,
+    Option<(&'a str, &'a LineField, u16)>,
+);
+
+fn draw_prompt(frame: &mut Frame<'_>, prompt: &Prompt, home: Option<&Path>) {
+    let screen = frame.area();
+    let width = screen.width.saturating_sub(4).min(76);
+    let (title, lines, cursor): PromptView<'_> = match prompt {
+        Prompt::Path { base, field, .. } => {
+            let base = abbreviate(base, home);
+            (
+                "Save As",
+                vec![
+                    Line::from(vec![
+                        Span::raw("Folder ").fg(Color::DarkGray),
+                        Span::raw(base),
+                    ]),
+                    field_line("Name   ", field),
+                    Line::default(),
+                    Line::from("Enter save · Esc cancel · ~/ and absolute paths work")
+                        .fg(Color::DarkGray),
+                ],
+                Some(("Name   ", field, 1)),
+            )
+        }
+        Prompt::Find { field } => (
+            "Find",
+            vec![
+                field_line("Find ", field),
+                Line::default(),
+                Line::from("Enter next · Shift+Enter previous · Esc close").fg(Color::DarkGray),
+            ],
+            Some(("Find ", field, 0)),
+        ),
+        Prompt::Confirm {
+            kind,
+            selected,
+            message,
+            ..
+        } => {
+            let mut options = Vec::new();
+            for (i, label) in kind.options().iter().enumerate() {
+                let span = Span::raw(format!(" {label} "));
+                options.push(if i == *selected {
+                    span.reversed().bold()
+                } else {
+                    span
+                });
+                options.push(Span::raw("  "));
+            }
+            let title = match kind {
+                ConfirmKind::Quit => "Unsaved changes",
+                ConfirmKind::Overwrite => "Overwrite?",
+                ConfirmKind::Reload => "Reload?",
+            };
+            (
+                title,
+                vec![
+                    Line::from(message.as_str()),
+                    Line::default(),
+                    Line::from(options),
+                    Line::from("←/→ choose · Enter confirm · Esc cancel").fg(Color::DarkGray),
+                ],
+                None,
+            )
+        }
+        Prompt::Help => {
+            let lines = HELP
+                .iter()
+                .map(|(keys, action)| {
+                    Line::from(vec![
+                        Span::raw(format!("{keys:<24}")).bold(),
+                        Span::raw(*action),
+                    ])
+                })
+                .chain([
+                    Line::default(),
+                    Line::from("Any key closes this help").fg(Color::DarkGray),
+                ])
+                .collect();
+            ("Keys", lines, None)
+        }
+    };
+    let height = lines.len() as u16 + 2;
+    let area = centered(screen, width, height);
+    let block = Block::bordered()
+        .border_type(BorderType::Rounded)
+        .title(format!(" {title} "))
+        .border_style(Color::Cyan);
+    let inner = block.inner(area);
+    frame.render_widget(Clear, area);
+    frame.render_widget(
+        Paragraph::new(lines)
+            .block(block)
+            .wrap(Wrap { trim: false }),
+        area,
+    );
+    if let Some((label, field, row)) = cursor {
+        let before: usize = field.text.chars().take(field.cursor).map(|_| 1).sum();
+        let x = inner.x + (label.len() + before) as u16;
+        frame.set_cursor_position(Position {
+            x: x.min(inner.right().saturating_sub(1)),
+            y: inner.y + row,
+        });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{clipboard::testing::Recorder, document::Document, document::tests::fixture};
+    use ratatui::style::Modifier;
+    use ratatui::{
+        Terminal,
+        backend::TestBackend,
+        buffer::Buffer,
+        crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers},
+    };
+    use ratatui_textarea::CursorMove;
+    use std::fs;
+
+    type R = Result<(), Box<dyn std::error::Error>>;
+
+    struct T {
+        app: App,
+        preview: Preview,
+        terminal: Terminal<TestBackend>,
+    }
+
+    impl T {
+        fn new(
+            root: &Path,
+            path: Option<&str>,
+            read_only: bool,
+            home: Option<PathBuf>,
+            w: u16,
+            h: u16,
+        ) -> Self {
+            let doc =
+                Document::open(root.to_path_buf(), path.map(PathBuf::from), !read_only).unwrap();
+            let app = App::new(doc, read_only, Box::new(Recorder::default()));
+            Self {
+                app,
+                preview: Preview::new(home),
+                terminal: Terminal::new(TestBackend::new(w, h)).unwrap(),
+            }
+        }
+        fn send(&mut self, event: Event) -> &mut Self {
+            let w = self.terminal.backend().buffer().area.width;
+            self.app.handle_event(event, w, None);
+            self
+        }
+        fn key(&mut self, code: KeyCode) -> &mut Self {
+            self.send(Event::Key(KeyEvent::new(code, KeyModifiers::NONE)))
+        }
+        fn draw(&mut self) -> &Buffer {
+            let (app, preview) = (&mut self.app, &mut self.preview);
+            self.terminal.draw(|f| draw(f, app, preview)).unwrap();
+            self.terminal.backend().buffer()
+        }
+        fn resize(&mut self, w: u16, h: u16) {
+            self.terminal.backend_mut().resize(w, h);
+            self.send(Event::Resize(w, h));
+        }
+    }
+
+    fn row_text(buf: &Buffer, y: u16, xs: std::ops::Range<u16>) -> String {
+        xs.map(|x| buf[(x, y)].symbol().to_string()).collect()
+    }
+
+    fn screen(buf: &Buffer) -> String {
+        (0..buf.area.height)
+            .map(|y| row_text(buf, y, 0..buf.area.width) + "\n")
+            .collect()
+    }
+
+    /// Find `needle` within columns `xs`; returns (x, y) of its first cell.
+    fn find(buf: &Buffer, xs: std::ops::Range<u16>, needle: &str) -> Option<(u16, u16)> {
+        for y in 0..buf.area.height {
+            let cells: Vec<String> = xs
+                .clone()
+                .map(|x| buf[(x, y)].symbol().to_string())
+                .collect();
+            let row: String = cells.concat();
+            if let Some(byte) = row.find(needle) {
+                // Cells here are single-width ASCII in the asserted regions.
+                let col = row[..byte].chars().count() as u16;
+                return Some((xs.start + col, y));
+            }
+        }
+        None
+    }
+
+    #[test]
+    fn draws_live_preview() -> R {
+        let (_g, root) = fixture()?;
+        let mut t = T::new(&root, None, false, None, 120, 20);
+        t.send(Event::Paste(
+            "# Unique Title\n\nsome **bold** text\n".into(),
+        ))
+        .key(KeyCode::F(3));
+        assert_eq!(t.app.layout(), Layout::Split);
+        let buf = t.draw().clone();
+        assert!(find(&buf, 0..60, "**bold**").is_some(), "{}", screen(&buf));
+        let (x, y) = find(&buf, 60..120, "some bold text").expect("rendered preview");
+        assert!(buf[(x + 5, y)].modifier.contains(Modifier::BOLD));
+        assert!(!buf[(x, y)].modifier.contains(Modifier::BOLD));
+        let (hx, hy) = find(&buf, 60..120, "Unique Title").expect("heading");
+        let cell = &buf[(hx, hy)];
+        assert!(
+            cell.modifier != Modifier::empty() || cell.fg != Color::Reset,
+            "heading is styled"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn renders_fenced_command_as_terminal_block() -> R {
+        let (_g, root) = fixture()?;
+        let mut t = T::new(&root, None, false, None, 120, 20);
+        t.send(Event::Paste("```sh\nastro dev --background\n```\n".into()))
+            .key(KeyCode::F(3));
+
+        let buf = t.draw().clone();
+        let (x, y) =
+            find(&buf, 60..120, "astro dev --background").expect("command in the rendered preview");
+        assert!(find(&buf, 60..120, " sh").is_some(), "{}", screen(&buf));
+        assert!(find(&buf, 60..120, "```").is_none(), "{}", screen(&buf));
+        assert_ne!(buf[(x, y)].fg, Color::Reset);
+        assert_eq!(buf[(x, y)].bg, Color::Black);
+        // The panel spans the whole preview width, not just the text.
+        assert_eq!(buf[(118, y)].bg, Color::Black);
+        Ok(())
+    }
+
+    #[test]
+    fn renders_unlabeled_fence_as_padded_panel() -> R {
+        let (_g, root) = fixture()?;
+        let mut t = T::new(&root, None, false, None, 120, 20);
+        t.send(Event::Paste(
+            "Run:\n\n```\nastro dev --background\n\n```\n\nafter\n".into(),
+        ))
+        .key(KeyCode::F(3));
+
+        let buf = t.draw().clone();
+        let (_, y) = find(&buf, 60..120, "astro dev --background").expect("command");
+        let (_, after) = find(&buf, 60..120, "after").expect("text after the block");
+        // Label row above, one padding row below, then the paragraph gap.
+        assert_eq!(buf[(62, y - 1)].bg, Color::Black, "{}", screen(&buf));
+        assert_eq!(buf[(62, y + 1)].bg, Color::Black, "{}", screen(&buf));
+        assert_eq!(buf[(62, y + 2)].bg, Color::Reset, "{}", screen(&buf));
+        assert_eq!(after, y + 3, "{}", screen(&buf));
+        assert!(find(&buf, 60..120, "▸").is_none(), "{}", screen(&buf));
+        Ok(())
+    }
+
+    #[test]
+    fn clamps_wrapped_scroll_on_resize() -> R {
+        let (_g, root) = fixture()?;
+        fs::write(root.join("long.md"), "word ".repeat(200))?;
+        let mut t = T::new(&root, Some("long.md"), true, None, 30, 10);
+        t.key(KeyCode::End);
+        t.draw();
+        assert!(t.preview.offset > 0);
+        assert_eq!(t.preview.offset, t.preview.max_offset);
+        t.key(KeyCode::Up);
+        t.draw();
+        let before = t.preview.offset;
+        assert!(before > 0 && !t.app.follow());
+        t.resize(200, 10);
+        t.draw();
+        assert!(t.preview.offset <= t.preview.max_offset);
+        assert!(t.preview.offset < before);
+        Ok(())
+    }
+
+    #[test]
+    fn draws_path_prompt() -> R {
+        let (_g, root) = fixture()?;
+        let project = root.join("project");
+        fs::create_dir(&project)?;
+        let mut t = T::new(&project, None, false, Some(root.clone()), 100, 20);
+        t.key(KeyCode::F(2));
+        let text = screen(t.draw());
+        assert!(text.contains("~/project"), "{text}");
+        assert!(text.contains("untitled.md"), "{text}");
+        assert!(text.contains("Esc cancel"), "{text}");
+        Ok(())
+    }
+
+    #[test]
+    fn draws_status_and_badges() -> R {
+        let (_g, root) = fixture()?;
+        fs::write(root.join("a.md"), "two words\n")?;
+        let mut t = T::new(&root, Some("a.md"), false, None, 120, 10);
+        let text = screen(t.draw());
+        assert!(text.contains("Ln 1, Col 1 · 2 words"), "{text}");
+
+        t.send(Event::Paste("x".into()));
+        fs::write(root.join("a.md"), "changed elsewhere\n")?;
+        t.app.tick(Instant::now());
+        let text = screen(t.draw());
+        assert!(text.contains("changed on disk"), "{text}");
+        assert!(text.contains("●"), "{text}");
+
+        let mut v = T::new(&root, Some("a.md"), true, None, 80, 10);
+        let text = screen(v.draw());
+        assert!(text.contains("100%"), "{text}");
+        assert!(text.contains("read-only"), "{text}");
+        Ok(())
+    }
+
+    #[test]
+    fn split_preview_follows_cursor() -> R {
+        let (_g, root) = fixture()?;
+        let doc: String = (0..200).map(|i| format!("line {i}\n\n")).collect();
+        fs::write(root.join("long.md"), doc)?;
+        let mut t = T::new(&root, Some("long.md"), false, None, 120, 30);
+        t.key(KeyCode::F(3));
+        t.app.editor.move_cursor(CursorMove::Jump(300, 0)); // source row 300 holds "line 150"
+        let buf = t.draw().clone();
+        assert!(t.preview.offset > 0);
+        assert!(
+            find(&buf, 60..120, "line 150").is_some(),
+            "{}",
+            screen(&buf)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn help_overlay_lists_keys() -> R {
+        let (_g, root) = fixture()?;
+        let mut t = T::new(&root, None, false, None, 100, 30);
+        t.send(Event::Key(KeyEvent::new(
+            KeyCode::Char('g'),
+            KeyModifiers::CONTROL,
+        )));
+        let text = screen(t.draw());
+        assert!(
+            text.contains("Save As") && text.contains("Ctrl+Q"),
+            "{text}"
+        );
+        t.key(KeyCode::Char('x'));
+        assert!(t.app.prompt().is_none());
+        assert_eq!(t.app.source(), "");
+        Ok(())
+    }
+}

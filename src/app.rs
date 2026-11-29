@@ -1,0 +1,1158 @@
+//! Editor state, key routing, prompts and the save/reload flows. No terminal I/O here.
+
+use std::{
+    collections::VecDeque,
+    path::{Path, PathBuf},
+    time::{Duration, Instant},
+};
+
+use ratatui::{
+    crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers},
+    style::Style,
+};
+use ratatui_textarea::{TextArea, WrapMode};
+
+use crate::{
+    clipboard::Clipboard,
+    document::{self, DiskState, Document, SavePreparation, SaveTicket},
+};
+
+pub(crate) const SPLIT_MIN_COLUMNS: u16 = 100;
+const POLL_INTERVAL: Duration = Duration::from_millis(250);
+const STATUS_TTL: Duration = Duration::from_secs(4);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Layout {
+    Edit,
+    Split,
+    Preview,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Focus {
+    Source,
+    Preview,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PreviewScroll {
+    Up,
+    Down,
+    PageUp,
+    PageDown,
+    Top,
+    Bottom,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SavePurpose {
+    Save,
+    Quit,
+}
+
+/// A single-line text field used by the path and find prompts.
+#[derive(Debug, Default, Clone)]
+pub(crate) struct LineField {
+    pub(crate) text: String,
+    /// Cursor position in characters.
+    pub(crate) cursor: usize,
+}
+
+impl LineField {
+    fn new(text: impl Into<String>) -> Self {
+        let text = text.into();
+        let cursor = text.chars().count();
+        Self { text, cursor }
+    }
+
+    fn byte_at(&self, chars: usize) -> usize {
+        self.text
+            .char_indices()
+            .nth(chars)
+            .map_or(self.text.len(), |(i, _)| i)
+    }
+
+    fn insert(&mut self, s: &str) {
+        let s: String = s.chars().filter(|c| !c.is_control()).collect();
+        let at = self.byte_at(self.cursor);
+        self.text.insert_str(at, &s);
+        self.cursor += s.chars().count();
+    }
+
+    /// Returns true when the key was a field-editing key.
+    fn handle(&mut self, key: &KeyEvent) -> bool {
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        let len = self.text.chars().count();
+        match key.code {
+            KeyCode::Char('u') if ctrl => *self = Self::default(),
+            KeyCode::Char('a') if ctrl => self.cursor = 0,
+            KeyCode::Char('e') if ctrl => self.cursor = len,
+            KeyCode::Char(c) if !ctrl => self.insert(c.encode_utf8(&mut [0; 4])),
+            KeyCode::Backspace if self.cursor > 0 => {
+                self.cursor -= 1;
+                let at = self.byte_at(self.cursor);
+                self.text.remove(at);
+            }
+            KeyCode::Delete if self.cursor < len => {
+                let at = self.byte_at(self.cursor);
+                self.text.remove(at);
+            }
+            KeyCode::Left => self.cursor = self.cursor.saturating_sub(1),
+            KeyCode::Right => self.cursor = (self.cursor + 1).min(len),
+            KeyCode::Home => self.cursor = 0,
+            KeyCode::End => self.cursor = len,
+            KeyCode::Backspace | KeyCode::Delete => {}
+            _ => return false,
+        }
+        true
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ConfirmKind {
+    Quit,
+    Overwrite,
+    Reload,
+}
+
+impl ConfirmKind {
+    pub(crate) fn options(self) -> &'static [&'static str] {
+        match self {
+            ConfirmKind::Quit => &["Save", "Discard", "Cancel"],
+            ConfirmKind::Overwrite => &["Cancel", "Overwrite"],
+            ConfirmKind::Reload => &["Cancel", "Reload"],
+        }
+    }
+
+    fn cancel_index(self) -> usize {
+        self.options()
+            .iter()
+            .position(|o| *o == "Cancel")
+            .unwrap_or(0)
+    }
+}
+
+#[derive(Debug)]
+pub(crate) enum Prompt {
+    Path {
+        purpose: SavePurpose,
+        base: PathBuf,
+        field: LineField,
+    },
+    Confirm {
+        kind: ConfirmKind,
+        selected: usize,
+        message: String,
+        pending: Option<(SaveTicket, SavePurpose)>,
+    },
+    Find {
+        field: LineField,
+    },
+    Help,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Status {
+    pub(crate) text: String,
+    pub(crate) error: bool,
+    shown_at: Option<Instant>,
+}
+
+pub(crate) struct App {
+    pub(crate) editor: TextArea<'static>,
+    pub(crate) document: Document,
+    read_only: bool,
+    clipboard: Box<dyn Clipboard>,
+    layout: Layout,
+    split_focus: Focus,
+    prompt: Option<Prompt>,
+    status: Option<Status>,
+    exit: bool,
+    disk_badge: Option<DiskState>,
+    follow: bool,
+    scroll_queue: VecDeque<PreviewScroll>,
+    last_poll: Option<Instant>,
+    last_query: String,
+}
+
+fn ctrl_char(key: &KeyEvent, c: char) -> bool {
+    key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char(c)
+}
+
+fn plain(key: &KeyEvent) -> bool {
+    !key.modifiers
+        .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+}
+
+/// Terminal pastes on macOS separate lines with a bare `\r` (B2).
+pub(crate) fn normalize_paste(text: &str) -> String {
+    text.replace("\r\n", "\n").replace('\r', "\n")
+}
+
+fn build_editor(source: &str) -> TextArea<'static> {
+    let mut editor = TextArea::new(source.split('\n').map(String::from).collect());
+    editor.set_wrap_mode(WrapMode::WordOrGlyph);
+    editor.set_cursor_line_style(Style::default());
+    editor
+}
+
+/// List continuation for Markdown-aware Enter (VX-03).
+/// Returns the marker for the next line and the byte length of the current line's prefix.
+fn list_continuation(line: &str) -> Option<(String, usize)> {
+    let indent_len = line.len() - line.trim_start_matches([' ', '\t']).len();
+    let (indent, rest) = line.split_at(indent_len);
+    let bytes = rest.as_bytes();
+    let (next, marker_len) = if let Some(after) = rest.strip_prefix("> ") {
+        let _ = after;
+        ("> ".to_string(), 2)
+    } else if bytes.len() >= 2 && matches!(bytes[0], b'-' | b'*' | b'+') && bytes[1] == b' ' {
+        let bullet = bytes[0] as char;
+        let after = &rest[2..];
+        if ["[ ] ", "[x] ", "[X] "]
+            .iter()
+            .any(|t| after.starts_with(t))
+        {
+            (format!("{bullet} [ ] "), 6)
+        } else {
+            (format!("{bullet} "), 2)
+        }
+    } else {
+        let digits = rest.bytes().take_while(u8::is_ascii_digit).count();
+        let tail = &rest[digits..];
+        if digits == 0 || digits > 9 || !(tail.starts_with(". ") || tail.starts_with(") ")) {
+            return None;
+        }
+        let n: u64 = rest[..digits].parse().ok()?;
+        (format!("{}{} ", n + 1, &tail[..1]), digits + 2)
+    };
+    Some((format!("{indent}{next}"), indent_len + marker_len))
+}
+
+impl App {
+    pub(crate) fn new(document: Document, read_only: bool, clipboard: Box<dyn Clipboard>) -> Self {
+        let editor = build_editor(document.saved_source());
+        App {
+            editor,
+            document,
+            read_only,
+            clipboard,
+            layout: if read_only {
+                Layout::Preview
+            } else {
+                Layout::Edit
+            },
+            split_focus: Focus::Source,
+            prompt: None,
+            status: None,
+            exit: false,
+            disk_badge: None,
+            follow: false,
+            scroll_queue: VecDeque::new(),
+            last_poll: None,
+            last_query: String::new(),
+        }
+    }
+
+    // ----- state for the UI -----
+
+    pub(crate) fn source(&self) -> String {
+        self.editor.lines().join("\n")
+    }
+
+    pub(crate) fn should_exit(&self) -> bool {
+        self.exit
+    }
+
+    pub(crate) fn read_only(&self) -> bool {
+        self.read_only
+    }
+
+    pub(crate) fn layout(&self) -> Layout {
+        self.layout
+    }
+
+    pub(crate) fn focus(&self) -> Focus {
+        match self.layout {
+            Layout::Edit => Focus::Source,
+            Layout::Preview => Focus::Preview,
+            Layout::Split => self.split_focus,
+        }
+    }
+
+    pub(crate) fn prompt(&self) -> Option<&Prompt> {
+        self.prompt.as_ref()
+    }
+
+    pub(crate) fn status(&self) -> Option<&Status> {
+        self.status.as_ref()
+    }
+
+    pub(crate) fn disk_badge(&self) -> Option<DiskState> {
+        self.disk_badge
+    }
+
+    pub(crate) fn follow(&self) -> bool {
+        self.follow
+    }
+
+    pub(crate) fn is_dirty(&self) -> bool {
+        !self.read_only && self.source() != self.document.saved_source()
+    }
+
+    pub(crate) fn take_preview_scroll(&mut self) -> Option<PreviewScroll> {
+        self.scroll_queue.pop_front()
+    }
+
+    fn set_status(&mut self, text: impl Into<String>, error: bool) {
+        self.status = Some(Status {
+            text: text.into(),
+            error,
+            shown_at: None,
+        });
+    }
+
+    fn doc_label(&self) -> String {
+        self.document
+            .display_path()
+            .unwrap_or_else(|| "Untitled".into())
+    }
+
+    // ----- events -----
+
+    pub(crate) fn handle_event(&mut self, event: Event, columns: u16, home: Option<&Path>) {
+        let columns = match event {
+            Event::Resize(w, _) => w,
+            _ => columns,
+        };
+        if self.layout == Layout::Split && columns < SPLIT_MIN_COLUMNS {
+            self.layout = Layout::Edit;
+            self.split_focus = Focus::Source;
+        }
+        match event {
+            Event::Paste(text) => self.handle_paste(&normalize_paste(&text)),
+            Event::Key(key) if key.kind != KeyEventKind::Release => {
+                self.handle_key(key, columns, home)
+            }
+            _ => {}
+        }
+    }
+
+    fn handle_paste(&mut self, text: &str) {
+        let editable = !self.read_only && self.focus() == Focus::Source;
+        match &mut self.prompt {
+            Some(Prompt::Path { field, .. } | Prompt::Find { field }) => {
+                field.insert(&text.replace('\n', " "))
+            }
+            Some(_) => {}
+            None if editable => {
+                self.editor.insert_str(text);
+            }
+            None => {}
+        }
+    }
+
+    fn handle_key(&mut self, key: KeyEvent, columns: u16, home: Option<&Path>) {
+        if self.prompt.is_some() {
+            self.handle_prompt_key(key, home);
+        } else if self.read_only {
+            self.handle_viewer_key(key);
+        } else if !self.handle_shortcut(&key, columns) {
+            match self.focus() {
+                Focus::Source => self.handle_source_key(key),
+                Focus::Preview => {
+                    if let Some(intent) = Self::scroll_intent(&key, false) {
+                        self.queue_scroll(intent);
+                    }
+                }
+            }
+        }
+    }
+
+    fn scroll_intent(key: &KeyEvent, letters: bool) -> Option<PreviewScroll> {
+        if key
+            .modifiers
+            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+        {
+            return None;
+        }
+        Some(match key.code {
+            KeyCode::Up => PreviewScroll::Up,
+            KeyCode::Down => PreviewScroll::Down,
+            KeyCode::PageUp => PreviewScroll::PageUp,
+            KeyCode::PageDown => PreviewScroll::PageDown,
+            KeyCode::Home => PreviewScroll::Top,
+            KeyCode::End => PreviewScroll::Bottom,
+            KeyCode::Char('k') if letters => PreviewScroll::Up,
+            KeyCode::Char('j') if letters => PreviewScroll::Down,
+            KeyCode::Char('b') if letters => PreviewScroll::PageUp,
+            KeyCode::Char(' ') if letters => PreviewScroll::PageDown,
+            KeyCode::Char('g') if letters => PreviewScroll::Top,
+            KeyCode::Char('G') if letters => PreviewScroll::Bottom,
+            _ => return None,
+        })
+    }
+
+    fn queue_scroll(&mut self, intent: PreviewScroll) {
+        match intent {
+            PreviewScroll::Bottom => self.follow = true,
+            PreviewScroll::Up | PreviewScroll::PageUp | PreviewScroll::Top => self.follow = false,
+            PreviewScroll::Down | PreviewScroll::PageDown => {}
+        }
+        self.scroll_queue.push_back(intent);
+    }
+
+    fn handle_viewer_key(&mut self, key: KeyEvent) {
+        if ctrl_char(&key, 'q')
+            || (plain(&key) && matches!(key.code, KeyCode::Char('q') | KeyCode::Esc))
+        {
+            self.exit = true;
+        } else if ctrl_char(&key, 'g') || key.code == KeyCode::F(1) {
+            self.prompt = Some(Prompt::Help);
+        } else if let Some(intent) = Self::scroll_intent(&key, true) {
+            self.queue_scroll(intent);
+        }
+    }
+
+    /// App-level shortcuts. Returns true when the key was consumed.
+    fn handle_shortcut(&mut self, key: &KeyEvent, columns: u16) -> bool {
+        let source_focus = self.focus() == Focus::Source;
+        if ctrl_char(key, 's') {
+            self.save(SavePurpose::Save);
+        } else if key.code == KeyCode::F(2) || ctrl_char(key, 'o') {
+            self.open_save_as(SavePurpose::Save);
+        } else if key.code == KeyCode::F(3) || ctrl_char(key, 'p') {
+            self.cycle_layout(columns);
+        } else if key.code == KeyCode::F(6) || ctrl_char(key, 't') {
+            if self.layout == Layout::Split {
+                self.split_focus = match self.split_focus {
+                    Focus::Source => Focus::Preview,
+                    Focus::Preview => Focus::Source,
+                };
+            }
+        } else if ctrl_char(key, 'q') {
+            if self.is_dirty() {
+                self.prompt = Some(Prompt::Confirm {
+                    kind: ConfirmKind::Quit,
+                    selected: ConfirmKind::Quit.cancel_index(),
+                    message: "Save changes before quitting?".into(),
+                    pending: None,
+                });
+            } else {
+                self.exit = true;
+            }
+        } else if ctrl_char(key, 'g') || key.code == KeyCode::F(1) {
+            self.prompt = Some(Prompt::Help);
+        } else if ctrl_char(key, 'f') {
+            self.prompt = Some(Prompt::Find {
+                field: LineField::new(self.last_query.clone()),
+            });
+        } else if ctrl_char(key, 'l') {
+            self.request_reload();
+        } else if ctrl_char(key, 'v') {
+            // Deliberately unbound: the textarea would page down. Paste is Cmd+V.
+        } else if ctrl_char(key, 'z') {
+            if source_focus {
+                self.editor.undo();
+            }
+        } else if ctrl_char(key, 'y') {
+            if source_focus {
+                self.editor.redo();
+            }
+        } else if ctrl_char(key, 'c') {
+            self.copy_selection(false);
+        } else if ctrl_char(key, 'x') {
+            if source_focus {
+                self.copy_selection(true);
+            }
+        } else {
+            return false;
+        }
+        true
+    }
+
+    fn copy_selection(&mut self, cut: bool) {
+        if self.editor.selection_range().is_none() {
+            self.set_status("Nothing selected — Ctrl+Q quits", false);
+            return;
+        }
+        if cut {
+            self.editor.cut();
+        } else {
+            self.editor.copy();
+            self.editor.cancel_selection();
+        }
+        let text = self.editor.yank_text();
+        if let Err(e) = self.clipboard.copy(&text) {
+            self.set_status(format!("Clipboard unavailable: {e}"), true);
+        }
+    }
+
+    fn cycle_layout(&mut self, columns: u16) {
+        let wide = columns >= SPLIT_MIN_COLUMNS;
+        self.layout = match (self.layout, wide) {
+            (Layout::Edit, true) => Layout::Split,
+            (Layout::Edit, false) => Layout::Preview,
+            (Layout::Split, _) => Layout::Preview,
+            (Layout::Preview, _) => Layout::Edit,
+        };
+        self.split_focus = Focus::Source;
+    }
+
+    fn handle_source_key(&mut self, key: KeyEvent) {
+        if key.code == KeyCode::Enter && key.modifiers.is_empty() {
+            self.markdown_enter();
+        } else {
+            self.editor.input(key);
+        }
+    }
+
+    fn markdown_enter(&mut self) {
+        let (row, col) = (self.editor.cursor().0, self.editor.cursor().1);
+        let line = &self.editor.lines()[row];
+        let col_byte = line.char_indices().nth(col).map_or(line.len(), |(i, _)| i);
+        match list_continuation(line) {
+            Some((_, prefix)) if col_byte == line.len() && line.len() == prefix => {
+                // An empty item: remove the marker instead of continuing.
+                self.editor.cancel_selection();
+                self.editor.delete_line_by_head();
+            }
+            Some((next, prefix))
+                if col_byte >= prefix && self.editor.selection_range().is_none() =>
+            {
+                self.editor.insert_str(format!("\n{next}"));
+            }
+            _ => self.editor.insert_newline(),
+        }
+    }
+
+    // ----- prompts -----
+
+    fn handle_prompt_key(&mut self, key: KeyEvent, home: Option<&Path>) {
+        let Some(prompt) = self.prompt.take() else {
+            return;
+        };
+        match prompt {
+            Prompt::Help => {}
+            Prompt::Path {
+                purpose,
+                base,
+                mut field,
+            } => match key.code {
+                KeyCode::Esc => self.set_status("Save cancelled", false),
+                KeyCode::Enter => self.submit_path(purpose, &base, &field.text, home),
+                _ => {
+                    field.handle(&key);
+                    self.prompt = Some(Prompt::Path {
+                        purpose,
+                        base,
+                        field,
+                    });
+                }
+            },
+            Prompt::Find { mut field } => {
+                if key.code == KeyCode::Esc {
+                    let _ = self.editor.set_search_pattern("");
+                } else if key.code == KeyCode::Enter || ctrl_char(&key, 'f') {
+                    let back = key.modifiers.contains(KeyModifiers::SHIFT);
+                    self.find(&field.text, back);
+                    self.prompt = Some(Prompt::Find { field });
+                } else {
+                    field.handle(&key);
+                    self.prompt = Some(Prompt::Find { field });
+                }
+            }
+            Prompt::Confirm {
+                kind,
+                mut selected,
+                message,
+                pending,
+            } => {
+                let options = kind.options();
+                let hotkey = match key.code {
+                    KeyCode::Char(c) if plain(&key) => options
+                        .iter()
+                        .position(|o| o.starts_with(c.to_ascii_uppercase())),
+                    _ => None,
+                };
+                match key.code {
+                    KeyCode::Esc => self.confirm(kind, kind.cancel_index(), pending),
+                    KeyCode::Enter => self.confirm(kind, selected, pending),
+                    _ if hotkey.is_some() => self.confirm(kind, hotkey.unwrap_or(0), pending),
+                    code => {
+                        match code {
+                            KeyCode::Left | KeyCode::Up | KeyCode::BackTab => {
+                                selected = (selected + options.len() - 1) % options.len();
+                            }
+                            KeyCode::Right | KeyCode::Down | KeyCode::Tab => {
+                                selected = (selected + 1) % options.len()
+                            }
+                            _ => {}
+                        }
+                        self.prompt = Some(Prompt::Confirm {
+                            kind,
+                            selected,
+                            message,
+                            pending,
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    fn confirm(
+        &mut self,
+        kind: ConfirmKind,
+        choice: usize,
+        pending: Option<(SaveTicket, SavePurpose)>,
+    ) {
+        match (kind, kind.options()[choice]) {
+            (ConfirmKind::Quit, "Save") => self.save(SavePurpose::Quit),
+            (ConfirmKind::Quit, "Discard") => self.exit = true,
+            (ConfirmKind::Overwrite, "Overwrite") => {
+                if let Some((ticket, purpose)) = pending {
+                    self.commit(ticket, purpose);
+                }
+            }
+            (ConfirmKind::Reload, "Reload") => self.reload_from_disk("Reloaded from disk"),
+            (ConfirmKind::Overwrite, _) => {
+                self.set_status("Save cancelled — file not overwritten", false)
+            }
+            _ => {}
+        }
+    }
+
+    fn find(&mut self, query: &str, back: bool) {
+        self.last_query = query.to_owned();
+        if query.is_empty() {
+            let _ = self.editor.set_search_pattern("");
+            return;
+        }
+        if let Err(e) = self
+            .editor
+            .set_search_pattern(format!("(?i){}", regex::escape(query)))
+        {
+            self.set_status(format!("Search failed: {e}"), true);
+            return;
+        }
+        let found = if back {
+            self.editor.search_back(false)
+        } else {
+            self.editor.search_forward(false)
+        };
+        if found {
+            self.status = None;
+        } else {
+            self.set_status("No match", true);
+        }
+    }
+
+    // ----- saving -----
+
+    fn open_save_as(&mut self, purpose: SavePurpose) {
+        self.prompt = Some(Prompt::Path {
+            purpose,
+            base: self.document.save_base(),
+            field: LineField::new(self.document.suggested_name()),
+        });
+    }
+
+    fn save(&mut self, purpose: SavePurpose) {
+        match self.document.path().map(Path::to_path_buf) {
+            None => self.open_save_as(purpose),
+            Some(path) => self.prepare_and_commit(&path, purpose),
+        }
+    }
+
+    fn submit_path(&mut self, purpose: SavePurpose, base: &Path, input: &str, home: Option<&Path>) {
+        match document::resolve_prompt_path(base, input, home) {
+            Ok(target) => self.prepare_and_commit(&target, purpose),
+            Err(e) => self.set_status(format!("Not saved: {e}"), true),
+        }
+    }
+
+    fn prepare_and_commit(&mut self, target: &Path, purpose: SavePurpose) {
+        match self.document.prepare_save(target) {
+            Ok(SavePreparation::Ready(ticket)) => self.commit(ticket, purpose),
+            Ok(SavePreparation::ConfirmOverwrite(ticket)) => {
+                let message = format!(
+                    "{} already exists. Overwrite it?",
+                    ticket.target().display()
+                );
+                self.prompt = Some(Prompt::Confirm {
+                    kind: ConfirmKind::Overwrite,
+                    selected: ConfirmKind::Overwrite.cancel_index(),
+                    message,
+                    pending: Some((ticket, purpose)),
+                });
+            }
+            Err(e) => self.set_status(format!("Not saved: {e}"), true),
+        }
+    }
+
+    fn commit(&mut self, ticket: SaveTicket, purpose: SavePurpose) {
+        let source = self.source();
+        match self.document.commit_save(ticket, &source) {
+            Ok(()) => {
+                self.disk_badge = None;
+                self.set_status(format!("Saved {}", self.doc_label()), false);
+                if purpose == SavePurpose::Quit {
+                    self.exit = true;
+                }
+            }
+            Err(e) => self.set_status(format!("Not saved: {e}"), true),
+        }
+    }
+
+    // ----- reloading (VX-01) -----
+
+    fn request_reload(&mut self) {
+        if self.document.path().is_none() {
+            self.set_status("Nothing to reload — the draft has no file yet", false);
+        } else if self.is_dirty() {
+            self.prompt = Some(Prompt::Confirm {
+                kind: ConfirmKind::Reload,
+                selected: ConfirmKind::Reload.cancel_index(),
+                message: "Discard unsaved edits and reload from disk?".into(),
+                pending: None,
+            });
+        } else {
+            self.reload_from_disk("Reloaded from disk");
+        }
+    }
+
+    fn reload_from_disk(&mut self, message: &str) {
+        if let Err(e) = self.document.reload() {
+            self.set_status(format!("Reload failed: {e}"), true);
+            return;
+        }
+        let (row, col) = (self.editor.cursor().0, self.editor.cursor().1);
+        // A fresh widget has no undo history, so stale content can't be restored by Ctrl+Z.
+        self.editor = build_editor(self.document.saved_source());
+        let row = row.min(self.editor.lines().len().saturating_sub(1));
+        self.editor.move_cursor(ratatui_textarea::CursorMove::Jump(
+            row.min(u16::MAX as usize) as u16,
+            col.min(u16::MAX as usize) as u16,
+        ));
+        self.disk_badge = None;
+        self.set_status(message, false);
+    }
+
+    /// Poll the file on disk and expire status messages.
+    pub(crate) fn tick(&mut self, now: Instant) {
+        if let Some(status) = &mut self.status {
+            match status.shown_at {
+                None => status.shown_at = Some(now),
+                Some(at) if now.duration_since(at) >= STATUS_TTL => self.status = None,
+                Some(_) => {}
+            }
+        }
+        if self
+            .last_poll
+            .is_some_and(|at| now.duration_since(at) < POLL_INTERVAL)
+        {
+            return;
+        }
+        self.last_poll = Some(now);
+        match self.document.disk_state() {
+            DiskState::Unchanged => self.disk_badge = None,
+            DiskState::Changed if !self.is_dirty() => {
+                self.reload_from_disk("Reloaded — changed on disk");
+                if let Some(status) = &mut self.status {
+                    status.shown_at = Some(now);
+                }
+            }
+            state => self.disk_badge = Some(state),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{clipboard::testing::Recorder, document::tests::fixture};
+    use std::fs;
+
+    type R = Result<(), Box<dyn std::error::Error>>;
+
+    fn key(code: KeyCode, modifiers: KeyModifiers) -> Event {
+        Event::Key(KeyEvent::new(code, modifiers))
+    }
+    fn k(code: KeyCode) -> Event {
+        key(code, KeyModifiers::NONE)
+    }
+    fn ctrl(c: char) -> Event {
+        key(KeyCode::Char(c), KeyModifiers::CONTROL)
+    }
+
+    struct T {
+        app: App,
+        clip: Recorder,
+        columns: u16,
+    }
+
+    impl T {
+        fn new(root: &Path, path: Option<&str>, read_only: bool) -> Self {
+            let doc =
+                Document::open(root.to_path_buf(), path.map(PathBuf::from), !read_only).unwrap();
+            let clip = Recorder::default();
+            Self {
+                app: App::new(doc, read_only, Box::new(clip.clone())),
+                clip,
+                columns: 120,
+            }
+        }
+        fn send(&mut self, event: Event) -> &mut Self {
+            self.app.handle_event(event, self.columns, None);
+            self
+        }
+        fn typed(&mut self, text: &str) -> &mut Self {
+            for c in text.chars() {
+                let mods = if c.is_uppercase() {
+                    KeyModifiers::SHIFT
+                } else {
+                    KeyModifiers::NONE
+                };
+                self.send(key(KeyCode::Char(c), mods));
+            }
+            self
+        }
+        fn paste(&mut self, text: &str) -> &mut Self {
+            self.send(Event::Paste(text.into()))
+        }
+        /// Replace a path prompt's prefilled text and submit it.
+        fn answer(&mut self, text: &str) -> &mut Self {
+            self.send(ctrl('u')).typed(text).send(k(KeyCode::Enter))
+        }
+        fn status(&self) -> String {
+            self.app
+                .status()
+                .map(|s| s.text.clone())
+                .unwrap_or_default()
+        }
+    }
+
+    #[test]
+    fn first_save_uses_project_folder() -> R {
+        let (_g, root) = fixture()?;
+        let mut t = T::new(&root, None, false);
+        t.paste("# Draft\n").send(ctrl('s'));
+        match t.app.prompt() {
+            Some(Prompt::Path { base, field, .. }) => {
+                assert_eq!(base, &root);
+                assert_eq!(field.text, "untitled.md");
+            }
+            other => panic!("{other:?}"),
+        }
+        t.send(k(KeyCode::Enter));
+        assert_eq!(fs::read(root.join("untitled.md"))?, b"# Draft\n");
+        assert!(!t.app.is_dirty());
+        assert_eq!(
+            t.app.document.path(),
+            Some(root.join("untitled.md").as_path())
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn save_as_cancel_retry_and_overwrite() -> R {
+        for save_as in [k(KeyCode::F(2)), ctrl('o')] {
+            let (_g, root) = fixture()?;
+            fs::write(root.join("exists.md"), "theirs\n")?;
+            let mut t = T::new(&root, None, false);
+            t.paste("mine\n");
+            t.send(save_as.clone()).answer("missing/a.md");
+            assert!(t.app.prompt().is_none());
+            assert!(t.status().contains("Not saved"), "{}", t.status());
+            assert_eq!(t.app.source(), "mine\n");
+            assert_eq!(t.app.document.path(), None);
+
+            t.send(save_as.clone()).send(k(KeyCode::Esc));
+            assert!(t.app.prompt().is_none());
+            assert_eq!(t.app.source(), "mine\n");
+
+            t.send(save_as.clone()).answer("exists.md");
+            assert!(matches!(
+                t.app.prompt(),
+                Some(Prompt::Confirm {
+                    kind: ConfirmKind::Overwrite,
+                    ..
+                })
+            ));
+            t.send(k(KeyCode::Enter));
+            assert_eq!(fs::read(root.join("exists.md"))?, b"theirs\n");
+            assert_eq!(t.app.document.path(), None);
+
+            t.send(save_as.clone())
+                .answer("exists.md")
+                .send(k(KeyCode::Right))
+                .send(k(KeyCode::Enter));
+            assert_eq!(fs::read(root.join("exists.md"))?, b"mine\n");
+            assert_eq!(
+                t.app.document.path(),
+                Some(root.join("exists.md").as_path())
+            );
+            t.typed("x").send(ctrl('s'));
+            assert_eq!(fs::read(root.join("exists.md"))?, b"mine\nx");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn dirty_quit_choices() -> R {
+        let (_g, root) = fixture()?;
+        fs::write(root.join("a.md"), "a\n")?;
+
+        // Cancel (default selection).
+        let mut t = T::new(&root, Some("a.md"), false);
+        t.typed("x").send(ctrl('q'));
+        assert!(matches!(
+            t.app.prompt(),
+            Some(Prompt::Confirm {
+                kind: ConfirmKind::Quit,
+                ..
+            })
+        ));
+        t.send(k(KeyCode::Enter));
+        assert!(!t.app.should_exit());
+        assert_eq!(t.app.source(), "xa\n");
+
+        // Discard.
+        t.send(ctrl('q'))
+            .send(k(KeyCode::Left))
+            .send(k(KeyCode::Enter));
+        assert!(t.app.should_exit());
+        assert_eq!(fs::read(root.join("a.md"))?, b"a\n");
+
+        // Save.
+        let mut t = T::new(&root, Some("a.md"), false);
+        t.typed("y")
+            .send(ctrl('q'))
+            .send(k(KeyCode::Left))
+            .send(k(KeyCode::Left))
+            .send(k(KeyCode::Enter));
+        assert!(t.app.should_exit());
+        assert_eq!(fs::read(root.join("a.md"))?, b"ya\n");
+
+        // Save on an untitled draft, then Esc on the path prompt.
+        let mut t = T::new(&root, None, false);
+        t.typed("z").send(ctrl('q')).typed("s");
+        assert!(matches!(
+            t.app.prompt(),
+            Some(Prompt::Path {
+                purpose: SavePurpose::Quit,
+                ..
+            })
+        ));
+        t.send(k(KeyCode::Esc));
+        assert!(!t.app.should_exit());
+        assert!(t.app.prompt().is_none());
+        assert_eq!(t.app.source(), "z");
+
+        // In-place conflict during quit-save.
+        let mut t = T::new(&root, Some("a.md"), false);
+        t.typed("w");
+        fs::write(root.join("a.md"), "external\n")?;
+        t.send(ctrl('q')).typed("s");
+        assert!(!t.app.should_exit());
+        assert!(t.status().contains("changed on disk"), "{}", t.status());
+        assert_eq!(fs::read(root.join("a.md"))?, b"external\n");
+        Ok(())
+    }
+
+    #[test]
+    fn layouts_focus_and_read_only() -> R {
+        let (_g, root) = fixture()?;
+        fs::write(root.join("a.md"), "a\n")?;
+        for (cycle, focus) in [(k(KeyCode::F(3)), k(KeyCode::F(6))), (ctrl('p'), ctrl('t'))] {
+            let mut t = T::new(&root, Some("a.md"), false);
+            t.send(cycle.clone());
+            assert_eq!(t.app.layout(), Layout::Split);
+            assert_eq!(t.app.focus(), Focus::Source);
+            t.send(focus.clone());
+            assert_eq!(t.app.focus(), Focus::Preview);
+            t.typed("x");
+            assert_eq!(t.app.source(), "a\n");
+            t.send(Event::Resize(99, 40));
+            t.columns = 99;
+            assert_eq!(t.app.layout(), Layout::Edit);
+            assert_eq!(t.app.focus(), Focus::Source);
+            t.send(cycle.clone());
+            assert_eq!(t.app.layout(), Layout::Preview);
+            t.typed("x").paste("y");
+            assert_eq!(t.app.source(), "a\n");
+            t.send(cycle.clone());
+            assert_eq!(t.app.layout(), Layout::Edit);
+        }
+
+        let mut t = T::new(&root, Some("a.md"), true);
+        assert_eq!(t.app.layout(), Layout::Preview);
+        t.paste("p");
+        for event in [
+            k(KeyCode::F(2)),
+            k(KeyCode::F(3)),
+            ctrl('s'),
+            ctrl('o'),
+            ctrl('l'),
+            k(KeyCode::Char('x')),
+        ] {
+            t.send(event);
+        }
+        assert!(t.app.prompt().is_none());
+        assert_eq!(t.app.source(), "a\n");
+        assert_eq!(t.app.layout(), Layout::Preview);
+        assert_eq!(fs::read(root.join("a.md"))?, b"a\n");
+        t.send(k(KeyCode::Char('G')));
+        assert!(t.app.follow());
+        assert_eq!(t.app.take_preview_scroll(), Some(PreviewScroll::Bottom));
+        t.send(k(KeyCode::Char('q')));
+        assert!(t.app.should_exit());
+        Ok(())
+    }
+
+    #[test]
+    fn normalizes_terminal_paste() -> R {
+        let (_g, root) = fixture()?;
+        let mut t = T::new(&root, None, false);
+        t.paste("a\rb\r\nc\n");
+        assert_eq!(t.app.source(), "a\nb\nc\n");
+        Ok(())
+    }
+
+    #[test]
+    fn mac_key_overrides() -> R {
+        let (_g, root) = fixture()?;
+        let mut t = T::new(&root, None, false);
+        t.typed("hello world");
+        for _ in 0..5 {
+            t.send(key(KeyCode::Left, KeyModifiers::SHIFT));
+        }
+        t.send(ctrl('c'));
+        assert_eq!(t.clip.0.borrow().as_slice(), ["world"]);
+        assert_eq!(t.app.source(), "hello world");
+
+        // Reselect the word from the end of the line and cut it.
+        t.send(k(KeyCode::End));
+        for _ in 0..5 {
+            t.send(key(KeyCode::Left, KeyModifiers::SHIFT));
+        }
+        t.send(ctrl('x'));
+        assert_eq!(t.app.source(), "hello ");
+        assert_eq!(t.clip.0.borrow().last().map(String::as_str), Some("world"));
+        t.send(ctrl('z'));
+        assert_eq!(t.app.source(), "hello world");
+        t.send(ctrl('y'));
+        assert_eq!(t.app.source(), "hello ");
+
+        let cursor = t.app.editor.cursor();
+        t.send(ctrl('v'));
+        assert_eq!(t.app.source(), "hello ");
+        assert_eq!(t.app.editor.cursor(), cursor);
+
+        t.send(ctrl('c'));
+        assert!(t.status().contains("Nothing selected"));
+        assert!(!t.app.should_exit());
+        Ok(())
+    }
+
+    #[test]
+    fn markdown_enter_continues_lists() -> R {
+        let (_g, root) = fixture()?;
+        for (line, next) in [
+            ("- a", "- "),
+            ("  * a", "  * "),
+            ("3. a", "4. "),
+            ("- [x] a", "- [ ] "),
+            ("> a", "> "),
+        ] {
+            let mut t = T::new(&root, None, false);
+            t.paste(line).send(k(KeyCode::Enter));
+            assert_eq!(t.app.source(), format!("{line}\n{next}"), "{line}");
+            t.send(ctrl('z'));
+            assert_eq!(t.app.source(), line, "undo {line}");
+        }
+        let mut t = T::new(&root, None, false);
+        t.paste("x\n- ").send(k(KeyCode::Enter));
+        assert_eq!(t.app.source(), "x\n");
+        let mut t = T::new(&root, None, false);
+        t.paste("plain").send(k(KeyCode::Enter));
+        assert_eq!(t.app.source(), "plain\n");
+        Ok(())
+    }
+
+    #[test]
+    fn find_moves_cursor() -> R {
+        let (_g, root) = fixture()?;
+        // The plan's fixture used a final `bar`, which can't match `BAR (`; give it a parenthesis.
+        fs::write(root.join("f.md"), "foo\nbar (x)\nbar (y)")?;
+        let mut t = T::new(&root, Some("f.md"), false);
+        t.send(ctrl('f')).typed("BAR (").send(k(KeyCode::Enter));
+        assert_eq!(t.app.editor.cursor(), (1, 0));
+        assert!(!t.app.status().is_some_and(|s| s.error));
+        t.send(k(KeyCode::Enter));
+        assert_eq!(t.app.editor.cursor(), (2, 0));
+        t.send(key(KeyCode::Enter, KeyModifiers::SHIFT));
+        assert_eq!(t.app.editor.cursor(), (1, 0));
+        t.send(ctrl('u')).typed("zzz").send(k(KeyCode::Enter));
+        assert_eq!(t.status(), "No match");
+        t.send(k(KeyCode::Esc));
+        assert!(t.app.prompt().is_none());
+        assert_eq!(t.app.source(), "foo\nbar (x)\nbar (y)");
+        Ok(())
+    }
+
+    #[test]
+    fn reloads_or_flags_disk_changes() -> R {
+        let (_g, root) = fixture()?;
+        let path = root.join("plan.md");
+        fs::write(&path, "one\n")?;
+        let mut t = T::new(&root, Some("plan.md"), false);
+        let start = Instant::now();
+        t.app.tick(start);
+        fs::write(&path, "two\n")?;
+        t.app.tick(start + Duration::from_secs(1));
+        assert_eq!(t.app.source(), "two\n");
+        assert!(t.status().contains("Reloaded"), "{}", t.status());
+
+        t.typed("x");
+        fs::write(&path, "three three\n")?;
+        t.app.tick(start + Duration::from_secs(2));
+        assert_eq!(t.app.source(), "xtwo\n");
+        assert_eq!(t.app.disk_badge(), Some(DiskState::Changed));
+
+        t.send(ctrl('s'));
+        assert!(t.status().contains("changed on disk"), "{}", t.status());
+        assert_eq!(fs::read(&path)?, b"three three\n");
+
+        t.send(ctrl('l')).send(k(KeyCode::Enter));
+        assert_eq!(t.app.source(), "xtwo\n");
+        t.send(ctrl('l'))
+            .send(k(KeyCode::Right))
+            .send(k(KeyCode::Enter));
+        assert_eq!(t.app.source(), "three three\n");
+        assert!(!t.app.is_dirty());
+        assert_eq!(t.app.disk_badge(), None);
+        // Undo can't bring back the stale buffer.
+        t.send(ctrl('z'));
+        assert_eq!(t.app.source(), "three three\n");
+
+        fs::remove_file(&path)?;
+        t.app.tick(start + Duration::from_secs(3));
+        assert_eq!(t.app.disk_badge(), Some(DiskState::Missing));
+        assert_eq!(t.app.source(), "three three\n");
+        Ok(())
+    }
+
+    #[test]
+    fn status_expires() -> R {
+        let (_g, root) = fixture()?;
+        let mut t = T::new(&root, None, false);
+        t.send(ctrl('c'));
+        let start = Instant::now();
+        t.app.tick(start);
+        assert!(t.app.status().is_some());
+        t.app.tick(start + Duration::from_secs(5));
+        assert!(t.app.status().is_none());
+        Ok(())
+    }
+}
