@@ -3,6 +3,7 @@ mod cli;
 mod clipboard;
 mod config;
 mod document;
+mod stdin;
 mod ui;
 
 use std::{
@@ -36,9 +37,10 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    let (path, read_only) = match launch {
-        cli::Launch::Edit(path) => (path, false),
-        cli::Launch::View(path) => (Some(path), true),
+    let (path, read_only, from_stdin) = match launch {
+        cli::Launch::Edit(path) => (path, false, false),
+        cli::Launch::View(path) => (Some(path), true, false),
+        cli::Launch::ViewStdin => (None, true, true),
         cli::Launch::Help | cli::Launch::Version => unreachable!(),
     };
     // Open the document first so file errors win over the terminal check.
@@ -49,7 +51,13 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
+    // With stdin piped, crossterm reads keys from /dev/tty instead.
+    let input_ok = if from_stdin {
+        std::fs::File::open("/dev/tty").is_ok()
+    } else {
+        io::stdin().is_terminal()
+    };
+    if !input_ok || !io::stdout().is_terminal() {
         eprintln!("mdedit: an interactive terminal is required for input and output");
         return ExitCode::FAILURE;
     }
@@ -59,6 +67,9 @@ fn main() -> ExitCode {
     let (config, warning) =
         config::load(config::config_path(xdg.as_deref(), home.as_deref()).as_deref());
     app.apply_config(config, warning);
+    if from_stdin {
+        app.attach_stdin(stdin::StdinStream::spawn());
+    }
     match ui::run(app, home) {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {

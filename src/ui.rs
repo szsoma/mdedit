@@ -387,10 +387,7 @@ fn draw_preview(
 }
 
 fn draw_header(frame: &mut Frame<'_>, area: Rect, app: &App) {
-    let name = app
-        .document
-        .display_path()
-        .unwrap_or_else(|| "Untitled".into());
+    let name = app.title();
     let mut spans = vec![
         Span::raw(" mdedit ").reversed(),
         Span::raw(" "),

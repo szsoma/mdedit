@@ -5,6 +5,7 @@ Usage:
   mdedit             Open a blank draft (first save goes to the current folder)
   mdedit PATH        Edit PATH, creating it on first save if it does not exist
   mdedit --view PATH Open PATH read-only with live reload
+  mdedit --view -    Read Markdown from stdin as it arrives (cmd | mdedit --view -)
   mdedit -h, --help  Print this help
   mdedit -V, --version
 
@@ -20,6 +21,7 @@ pub(crate) enum Launch {
     Version,
     Edit(Option<PathBuf>),
     View(PathBuf),
+    ViewStdin,
 }
 
 pub(crate) fn parse_args(args: impl IntoIterator<Item = OsString>) -> Result<Launch, String> {
@@ -35,7 +37,9 @@ pub(crate) fn parse_args(args: impl IntoIterator<Item = OsString>) -> Result<Lau
         let path = args
             .next()
             .ok_or_else(|| format!("{} requires a path", first.display()))?;
-        if first == "--view" {
+        if first == "--view" && path == "-" {
+            Launch::ViewStdin
+        } else if first == "--view" {
             Launch::View(path.into())
         } else {
             Launch::Edit(Some(path.into()))
@@ -65,6 +69,10 @@ mod tests {
         assert_eq!(
             parse_args(["--view".into(), "README.md".into()]),
             Ok(Launch::View("README.md".into()))
+        );
+        assert_eq!(
+            parse_args(["--view".into(), "-".into()]),
+            Ok(Launch::ViewStdin)
         );
         assert_eq!(parse_args(["--help".into()]), Ok(Launch::Help));
         assert_eq!(parse_args(["--version".into()]), Ok(Launch::Version));

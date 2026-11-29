@@ -16,6 +16,7 @@ use crate::{
     clipboard::Clipboard,
     config::{Config, StartLayout},
     document::{self, DiskState, Document, SavePreparation, SaveTicket},
+    stdin::StdinStream,
 };
 
 pub(crate) const SPLIT_MIN_COLUMNS: u16 = 100;
@@ -176,6 +177,8 @@ pub(crate) struct App {
     last_query: String,
     wrap: WrapMode,
     pub(crate) config: Config,
+    stream: Option<StdinStream>,
+    stream_text: String,
 }
 
 fn ctrl_char(key: &KeyEvent, c: char) -> bool {
@@ -255,7 +258,41 @@ impl App {
             last_query: String::new(),
             wrap: WrapMode::WordOrGlyph,
             config: Config::default(),
+            stream: None,
+            stream_text: String::new(),
         }
+    }
+
+    pub(crate) fn attach_stdin(&mut self, stream: StdinStream) {
+        self.stream = Some(stream);
+        self.follow = true;
+    }
+
+    /// Header title: `stdin` while streaming, otherwise the document label.
+    pub(crate) fn title(&self) -> String {
+        match &self.stream {
+            Some(s) if s.is_done() => "stdin".into(),
+            Some(_) => "stdin · reading…".into(),
+            None => self.doc_label(),
+        }
+    }
+
+    fn pump_stdin(&mut self) {
+        let Some(stream) = &mut self.stream else {
+            return;
+        };
+        let text = stream.drain();
+        if text.is_empty() {
+            return;
+        }
+        let text = if self.stream_text.is_empty() {
+            text.strip_prefix('\u{FEFF}').unwrap_or(&text).to_owned()
+        } else {
+            text
+        };
+        self.stream_text.push_str(&text);
+        // Read-only: rebuilding loses no undo history.
+        self.editor = build_editor(&self.stream_text.replace("\r\n", "\n"), self.wrap);
     }
 
     pub(crate) fn apply_config(&mut self, config: Config, warning: Option<String>) {
@@ -767,6 +804,7 @@ impl App {
 
     /// Poll the file on disk and expire status messages.
     pub(crate) fn tick(&mut self, now: Instant) {
+        self.pump_stdin();
         if let Some(status) = &mut self.status {
             match status.shown_at {
                 None => status.shown_at = Some(now),
@@ -798,6 +836,7 @@ impl App {
 mod tests {
     use super::*;
     use crate::config::{Config, StartLayout};
+    use crate::stdin::StdinStream;
     use crate::{clipboard::testing::Recorder, document::tests::fixture};
     use std::fs;
 
@@ -1210,6 +1249,26 @@ mod tests {
                 .status()
                 .is_some_and(|s| s.error && s.text.starts_with("Config ignored"))
         );
+        Ok(())
+    }
+
+    #[test]
+    fn streams_stdin_into_viewer() -> R {
+        let (_g, root) = fixture()?;
+        let mut t = T::new(&root, None, true);
+        let (tx, rx) = std::sync::mpsc::channel();
+        t.app.attach_stdin(StdinStream::from_receiver(rx));
+        assert!(t.app.follow());
+        tx.send(b"\xEF\xBB\xBF# Live\n- one\n".to_vec())?;
+        t.app.tick(Instant::now());
+        assert_eq!(t.app.source(), "# Live\n- one\n");
+        assert_eq!(t.app.title(), "stdin · reading…");
+        tx.send(b"- two\r\n".to_vec())?;
+        drop(tx);
+        t.app.tick(Instant::now());
+        assert_eq!(t.app.source(), "# Live\n- one\n- two\n");
+        assert_eq!(t.app.title(), "stdin");
+        assert!(!t.app.is_dirty());
         Ok(())
     }
 }
