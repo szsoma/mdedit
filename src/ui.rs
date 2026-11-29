@@ -242,6 +242,18 @@ pub(crate) fn run(mut app: App, home: Option<PathBuf>) -> io::Result<()> {
         restore_terminal();
         return Err(e);
     }
+    let size = match terminal.size() {
+        Ok(size) => size,
+        Err(e) => {
+            restore_terminal();
+            return Err(e);
+        }
+    };
+    app.handle_event(
+        ratatui::crossterm::event::Event::Resize(size.width, size.height),
+        size.width,
+        home.as_deref(),
+    );
     let result = event_loop(&mut terminal, &mut app, home);
     restore_terminal();
     result

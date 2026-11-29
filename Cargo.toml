@@ -9,5 +9,7 @@ description = "Terminal Markdown editor with live preview"
 ratatui = { version = "0.30", features = ["unstable-rendered-line-info"] }
 ratatui-textarea = { version = "0.9", features = ["crossterm", "search"] }
 regex = "1"
+serde = { version = "1.0.229", features = ["derive"] }
 tempfile = "3"
+toml = "0.9"
 tui-markdown = "0.3"

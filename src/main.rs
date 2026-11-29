@@ -1,6 +1,7 @@
 mod app;
 mod cli;
 mod clipboard;
+mod config;
 mod document;
 mod ui;
 
@@ -52,8 +53,13 @@ fn main() -> ExitCode {
         eprintln!("mdedit: an interactive terminal is required for input and output");
         return ExitCode::FAILURE;
     }
-    let app = app::App::new(document, read_only, Box::new(clipboard::Pbcopy));
-    match ui::run(app, document::home_dir()) {
+    let mut app = app::App::new(document, read_only, Box::new(clipboard::Pbcopy));
+    let home = document::home_dir();
+    let xdg = env::var_os("XDG_CONFIG_HOME").map(std::path::PathBuf::from);
+    let (config, warning) =
+        config::load(config::config_path(xdg.as_deref(), home.as_deref()).as_deref());
+    app.apply_config(config, warning);
+    match ui::run(app, home) {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             eprintln!("mdedit: {error}");

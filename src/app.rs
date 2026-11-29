@@ -14,6 +14,7 @@ use ratatui_textarea::{TextArea, WrapMode};
 
 use crate::{
     clipboard::Clipboard,
+    config::{Config, StartLayout},
     document::{self, DiskState, Document, SavePreparation, SaveTicket},
 };
 
@@ -173,6 +174,8 @@ pub(crate) struct App {
     scroll_queue: VecDeque<PreviewScroll>,
     last_poll: Option<Instant>,
     last_query: String,
+    wrap: WrapMode,
+    pub(crate) config: Config,
 }
 
 fn ctrl_char(key: &KeyEvent, c: char) -> bool {
@@ -189,9 +192,9 @@ pub(crate) fn normalize_paste(text: &str) -> String {
     text.replace("\r\n", "\n").replace('\r', "\n")
 }
 
-fn build_editor(source: &str) -> TextArea<'static> {
+fn build_editor(source: &str, wrap: WrapMode) -> TextArea<'static> {
     let mut editor = TextArea::new(source.split('\n').map(String::from).collect());
-    editor.set_wrap_mode(WrapMode::WordOrGlyph);
+    editor.set_wrap_mode(wrap);
     editor.set_cursor_line_style(Style::default());
     editor
 }
@@ -230,7 +233,7 @@ fn list_continuation(line: &str) -> Option<(String, usize)> {
 
 impl App {
     pub(crate) fn new(document: Document, read_only: bool, clipboard: Box<dyn Clipboard>) -> Self {
-        let editor = build_editor(document.saved_source());
+        let editor = build_editor(document.saved_source(), WrapMode::WordOrGlyph);
         App {
             editor,
             document,
@@ -250,7 +253,31 @@ impl App {
             scroll_queue: VecDeque::new(),
             last_poll: None,
             last_query: String::new(),
+            wrap: WrapMode::WordOrGlyph,
+            config: Config::default(),
         }
+    }
+
+    pub(crate) fn apply_config(&mut self, config: Config, warning: Option<String>) {
+        self.wrap = if config.wrap {
+            WrapMode::WordOrGlyph
+        } else {
+            WrapMode::None
+        };
+        self.editor.set_wrap_mode(self.wrap);
+        if self.read_only {
+            self.follow |= config.follow;
+        } else {
+            self.layout = match config.layout {
+                StartLayout::Edit => Layout::Edit,
+                StartLayout::Split => Layout::Split,
+                StartLayout::Preview => Layout::Preview,
+            };
+        }
+        if let Some(warning) = warning {
+            self.set_status(warning, true);
+        }
+        self.config = config;
     }
 
     // ----- state for the UI -----
@@ -728,7 +755,7 @@ impl App {
         }
         let (row, col) = (self.editor.cursor().0, self.editor.cursor().1);
         // A fresh widget has no undo history, so stale content can't be restored by Ctrl+Z.
-        self.editor = build_editor(self.document.saved_source());
+        self.editor = build_editor(self.document.saved_source(), self.wrap);
         let row = row.min(self.editor.lines().len().saturating_sub(1));
         self.editor.move_cursor(ratatui_textarea::CursorMove::Jump(
             row.min(u16::MAX as usize) as u16,
@@ -770,6 +797,7 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::{Config, StartLayout};
     use crate::{clipboard::testing::Recorder, document::tests::fixture};
     use std::fs;
 
@@ -1153,6 +1181,35 @@ mod tests {
         assert!(t.app.status().is_some());
         t.app.tick(start + Duration::from_secs(5));
         assert!(t.app.status().is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn applies_config() -> R {
+        let (_g, root) = fixture()?;
+        let config = Config {
+            layout: StartLayout::Split,
+            follow: true,
+            wrap: false,
+            ..Config::default()
+        };
+        let mut t = T::new(&root, None, false);
+        t.app.apply_config(config.clone(), None);
+        assert_eq!(t.app.layout(), Layout::Split);
+        assert!(!t.app.follow(), "follow applies to --view only");
+        t.columns = 80;
+        t.send(Event::Resize(80, 24));
+        assert_eq!(t.app.layout(), Layout::Edit);
+
+        let mut v = T::new(&root, None, true);
+        v.app.apply_config(config, Some("Config ignored: x".into()));
+        assert_eq!(v.app.layout(), Layout::Preview);
+        assert!(v.app.follow());
+        assert!(
+            v.app
+                .status()
+                .is_some_and(|s| s.error && s.text.starts_with("Config ignored"))
+        );
         Ok(())
     }
 }
