@@ -3,6 +3,8 @@ mod cli;
 mod clipboard;
 mod config;
 mod document;
+#[allow(dead_code)] // Wired into the Navigator in the next commit.
+mod outline;
 mod stdin;
 mod ui;
 

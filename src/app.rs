@@ -10,7 +10,7 @@ use ratatui::{
     crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers},
     style::Style,
 };
-use ratatui_textarea::{TextArea, WrapMode};
+use ratatui_textarea::{CursorMove, TextArea, WrapMode};
 
 use crate::{
     clipboard::Clipboard,
@@ -37,6 +37,7 @@ pub(crate) enum Focus {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(dead_code)] // The jump variants are queued by the Navigator in the next commit.
 pub(crate) enum PreviewScroll {
     Up,
     Down,
@@ -44,6 +45,10 @@ pub(crate) enum PreviewScroll {
     PageDown,
     Top,
     Bottom,
+    /// Centre the rendered text near this source row.
+    ToRow(usize),
+    /// Put the rendered heading with this index into `Outline.headings` at the top.
+    ToHeading(usize),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -188,6 +193,10 @@ fn ctrl_char(key: &KeyEvent, c: char) -> bool {
 fn plain(key: &KeyEvent) -> bool {
     !key.modifiers
         .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+}
+
+fn to_u16(n: usize) -> u16 {
+    u16::try_from(n).unwrap_or(u16::MAX)
 }
 
 /// Terminal pastes on macOS separate lines with a bare `\r` (B2).
@@ -456,10 +465,28 @@ impl App {
         })
     }
 
+    #[allow(dead_code)] // Used by the Navigator in the next commit.
+    pub(crate) fn jump_to_row(&mut self, row: usize) {
+        self.editor.cancel_selection();
+        self.editor.move_cursor(CursorMove::Jump(to_u16(row), 0));
+        self.queue_scroll(PreviewScroll::ToRow(row));
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))] // Used by the Navigator in the next commit.
+    pub(crate) fn jump_to_heading(&mut self, index: usize, row: usize) {
+        self.editor.cancel_selection();
+        self.editor.move_cursor(CursorMove::Jump(to_u16(row), 0));
+        self.queue_scroll(PreviewScroll::ToHeading(index));
+    }
+
     fn queue_scroll(&mut self, intent: PreviewScroll) {
         match intent {
             PreviewScroll::Bottom => self.follow = true,
-            PreviewScroll::Up | PreviewScroll::PageUp | PreviewScroll::Top => self.follow = false,
+            PreviewScroll::Up
+            | PreviewScroll::PageUp
+            | PreviewScroll::Top
+            | PreviewScroll::ToRow(_)
+            | PreviewScroll::ToHeading(_) => self.follow = false,
             PreviewScroll::Down | PreviewScroll::PageDown => {}
         }
         self.scroll_queue.push_back(intent);
@@ -794,10 +821,8 @@ impl App {
         // A fresh widget has no undo history, so stale content can't be restored by Ctrl+Z.
         self.editor = build_editor(self.document.saved_source(), self.wrap);
         let row = row.min(self.editor.lines().len().saturating_sub(1));
-        self.editor.move_cursor(ratatui_textarea::CursorMove::Jump(
-            row.min(u16::MAX as usize) as u16,
-            col.min(u16::MAX as usize) as u16,
-        ));
+        self.editor
+            .move_cursor(CursorMove::Jump(to_u16(row), to_u16(col)));
         self.disk_badge = None;
         self.set_status(message, false);
     }

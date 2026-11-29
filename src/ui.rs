@@ -47,6 +47,9 @@ const HELP: &[(&str, &str)] = &[
 /// A renderer-internal code-fence marker reserved for preview rendering.
 const CODE_FENCE_MARKER: &str = "\u{E000}";
 
+/// A renderer-internal heading marker, stripped after rendering.
+const HEADING_MARKER: char = '\u{E001}';
+
 /// The preview's small visual vocabulary for Markdown source code.
 ///
 /// Fenced code is intentionally rendered as a single consistent terminal block.
@@ -63,6 +66,17 @@ impl tui_markdown::StyleSheet for PreviewStyle {
     fn code_block_fence(&self) -> &str {
         CODE_FENCE_MARKER
     }
+
+    fn heading_marker(&self, level: u8) -> &str {
+        match level {
+            1 => "\u{E001}#",
+            2 => "\u{E001}##",
+            3 => "\u{E001}###",
+            4 => "\u{E001}####",
+            5 => "\u{E001}#####",
+            _ => "\u{E001}######",
+        }
+    }
 }
 
 /// Cached rendered Markdown plus the preview viewport.
@@ -71,6 +85,8 @@ struct Preview {
     source: Option<String>,
     width: u16,
     text: Text<'static>,
+    /// Rendered line index of each heading, in document order.
+    headings: Vec<usize>,
     offset: usize,
     max_offset: usize,
 }
@@ -82,6 +98,7 @@ impl Preview {
             source: None,
             width: 0,
             text: Text::default(),
+            headings: Vec::new(),
             offset: 0,
             max_offset: 0,
         }
@@ -92,10 +109,13 @@ impl Preview {
             return;
         }
         let options = tui_markdown::Options::new(PreviewStyle).table_width(width);
-        self.text = decorate_code_blocks(
+        let text = decorate_code_blocks(
             owned_text(tui_markdown::from_str_with_options(source, &options)),
             width,
         );
+        let (text, headings) = mark_headings(text);
+        self.text = text;
+        self.headings = headings;
         self.source = Some(source.to_owned());
         self.width = width;
     }
@@ -130,6 +150,30 @@ fn owned_text(text: Text<'_>) -> Text<'static> {
             })
             .collect(),
     }
+}
+
+/// Strip heading markers and return the rendered line index of each heading, in order.
+/// The marker follows any list or quote prefix, so look in every span.
+fn mark_headings(mut text: Text<'static>) -> (Text<'static>, Vec<usize>) {
+    let mut headings = Vec::new();
+    for (i, line) in text.lines.iter_mut().enumerate() {
+        if let Some(span) = line
+            .spans
+            .iter_mut()
+            .find(|span| span.content.contains(HEADING_MARKER))
+        {
+            span.content = Cow::Owned(span.content.replacen(HEADING_MARKER, "", 1));
+            headings.push(i);
+        }
+    }
+    (text, headings)
+}
+
+/// Rows the first `lines` occupy once wrapped to `width`.
+fn wrapped_rows(lines: &[Line<'static>], width: u16) -> usize {
+    Paragraph::new(Text::from(lines.to_vec()))
+        .wrap(Wrap { trim: false })
+        .line_count(width)
 }
 
 /// Render fenced code as a padded terminal panel that spans the preview width.
@@ -369,6 +413,15 @@ fn draw_preview(
                 PreviewScroll::PageDown => preview.offset + page,
                 PreviewScroll::Top => 0,
                 PreviewScroll::Bottom => preview.max_offset,
+                PreviewScroll::ToHeading(k) => {
+                    preview.headings.get(*k).map_or(preview.offset, |&i| {
+                        wrapped_rows(&preview.text.lines[..i], area.width)
+                    })
+                }
+                PreviewScroll::ToRow(row) => {
+                    let lines = app.editor.lines().len().max(1);
+                    (row * rows / lines).saturating_sub(height / 2)
+                }
             };
         }
         if app.follow() {
@@ -824,6 +877,31 @@ mod tests {
         t.key(KeyCode::Char('x'));
         assert!(t.app.prompt().is_none());
         assert_eq!(t.app.source(), "");
+        Ok(())
+    }
+
+    #[test]
+    fn jumps_preview_to_rendered_heading() -> R {
+        let (_g, root) = fixture()?;
+        let doc: String = (0..60).map(|i| format!("para {i}\n\n")).collect::<String>()
+            + "## Target heading\n\n"
+            + &"tail\n\n".repeat(20);
+        fs::write(root.join("h.md"), doc)?;
+        let mut t = T::new(&root, Some("h.md"), true, None, 60, 10);
+        t.draw();
+        t.app.jump_to_heading(0, 120);
+        let buf = t.draw().clone();
+        // Row 0 is the header, row 1 the pane border, row 2 the first preview row.
+        assert!(
+            row_text(&buf, 2, 0..60).contains("## Target heading"),
+            "{}",
+            screen(&buf)
+        );
+        assert!(
+            !screen(&buf).contains('\u{E001}'),
+            "marker must be stripped"
+        );
+        assert!(!t.app.follow());
         Ok(())
     }
 }
