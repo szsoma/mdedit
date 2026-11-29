@@ -7,6 +7,7 @@ mod document;
 mod navigator;
 mod outline;
 mod picker;
+mod recovery;
 mod stdin;
 mod ui;
 mod workspace;
@@ -20,6 +21,8 @@ use std::{
 use document::Document;
 
 fn main() -> ExitCode {
+    let home = document::home_dir();
+    let mut draft: Option<(std::path::PathBuf, String)> = None;
     let launch = match cli::parse_args(env::args_os().skip(1)) {
         Ok(cli::Launch::Help) => {
             println!("{}", cli::USAGE);
@@ -29,13 +32,44 @@ fn main() -> ExitCode {
             println!("mdedit {}", env!("CARGO_PKG_VERSION"));
             return ExitCode::SUCCESS;
         }
+        Ok(cli::Launch::Recover(choice)) => {
+            let xdg_state = env::var_os("XDG_STATE_HOME").map(std::path::PathBuf::from);
+            let orphans = recovery::recovery_dir(xdg_state.as_deref(), home.as_deref())
+                .map(|d| recovery::orphans(&d))
+                .unwrap_or_default();
+            let Some(n) = choice else {
+                if orphans.is_empty() {
+                    println!("No unsaved work to recover.");
+                }
+                for (i, (_, s)) in orphans.iter().enumerate() {
+                    let name = s.path.as_deref().map_or_else(
+                        || "untitled draft".into(),
+                        |p| document::abbreviate(p, home.as_deref()),
+                    );
+                    let age =
+                        workspace::format_age(recovery::now_secs().saturating_sub(s.saved_at));
+                    println!("{:>3}. {name} — {age} ago, {} bytes", i + 1, s.source.len());
+                }
+                return ExitCode::SUCCESS;
+            };
+            let Some((file, snapshot)) = orphans.into_iter().nth(n - 1) else {
+                eprintln!("mdedit: no recovery entry {n}; run mdedit --recover to list them");
+                return ExitCode::FAILURE;
+            };
+            match snapshot.path {
+                Some(path) => cli::Launch::Edit(vec![path]),
+                None => {
+                    draft = Some((file, snapshot.source));
+                    cli::Launch::Edit(Vec::new())
+                }
+            }
+        }
         Ok(launch) => launch,
         Err(error) => {
             eprintln!("mdedit: {error}\n\n{}", cli::USAGE);
             return ExitCode::FAILURE;
         }
     };
-    let home = document::home_dir();
     let launch_dir = match env::current_dir() {
         Ok(dir) => dir,
         Err(error) => {
@@ -47,7 +81,7 @@ fn main() -> ExitCode {
         cli::Launch::Edit(paths) => (paths, false, false),
         cli::Launch::View(paths) => (paths, true, false),
         cli::Launch::ViewStdin => (Vec::new(), true, true),
-        cli::Launch::Help | cli::Launch::Version => unreachable!(),
+        cli::Launch::Help | cli::Launch::Version | cli::Launch::Recover(_) => unreachable!(),
     };
     // A single directory argument becomes the workspace root (V2-06).
     let dir_root = match paths.as_slice() {
@@ -101,6 +135,16 @@ fn main() -> ExitCode {
             .clone()
             .unwrap_or_else(|| launch_dir.canonicalize().unwrap_or(launch_dir)),
     );
+    let xdg_state = env::var_os("XDG_STATE_HOME").map(std::path::PathBuf::from);
+    app.set_recovery_dir(recovery::recovery_dir(
+        xdg_state.as_deref(),
+        home.as_deref(),
+    ));
+    if let Some((file, source)) = draft {
+        app.restore_draft(&source);
+        let _ = std::fs::remove_file(file);
+    }
+    app.offer_recovery();
     if dir_root.is_some() {
         app.open_files();
     }

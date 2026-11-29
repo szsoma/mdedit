@@ -20,6 +20,7 @@ use crate::{
     navigator::{NavAction, NavTab, Navigator},
     outline::{self, Outline, TaskItem},
     picker::{FileAction, FilePicker},
+    recovery,
     stdin::StdinStream,
     workspace,
 };
@@ -27,6 +28,7 @@ use crate::{
 pub(crate) const SPLIT_MIN_COLUMNS: u16 = 100;
 const POLL_INTERVAL: Duration = Duration::from_millis(250);
 const STATUS_TTL: Duration = Duration::from_secs(4);
+const RECOVERY_INTERVAL: Duration = Duration::from_secs(2);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Layout {
@@ -124,6 +126,7 @@ pub(crate) enum ConfirmKind {
     Quit,
     Overwrite,
     Reload,
+    Recover,
 }
 
 impl ConfirmKind {
@@ -132,6 +135,7 @@ impl ConfirmKind {
             ConfirmKind::Quit => &["Save", "Discard", "Cancel"],
             ConfirmKind::Overwrite => &["Cancel", "Overwrite"],
             ConfirmKind::Reload => &["Cancel", "Reload"],
+            ConfirmKind::Recover => &["Restore", "Discard"],
         }
     }
 
@@ -178,6 +182,7 @@ struct Parked {
     disk_badge: Option<DiskState>,
     follow: bool,
     baseline: Option<String>,
+    recovery_written: Option<String>,
 }
 
 impl Parked {
@@ -213,6 +218,11 @@ pub(crate) struct App {
     pub(crate) root: PathBuf,
     /// Inactive buffers, most recently used first.
     parked: Vec<Parked>,
+    recovery_dir: Option<PathBuf>,
+    /// The source last written to this buffer's recovery file.
+    recovery_written: Option<String>,
+    last_recovery_write: Option<Instant>,
+    pending_recovery: Option<(PathBuf, String)>,
 }
 
 fn ctrl_char(key: &KeyEvent, c: char) -> bool {
@@ -304,6 +314,101 @@ impl App {
             change_index: None,
             root,
             parked: Vec::new(),
+            recovery_dir: None,
+            recovery_written: None,
+            last_recovery_write: None,
+            pending_recovery: None,
+        }
+    }
+
+    pub(crate) fn set_recovery_dir(&mut self, dir: Option<PathBuf>) {
+        self.recovery_dir = dir.filter(|_| !self.read_only && self.config.recovery);
+    }
+
+    fn recovery_file(&self, path: Option<&Path>) -> Option<PathBuf> {
+        self.recovery_dir
+            .as_deref()
+            .map(|d| recovery::file_for(d, path, std::process::id()))
+    }
+
+    fn write_recovery(&mut self, now: Instant, force: bool) {
+        let Some(file) = self.recovery_file(self.document.path()) else {
+            return;
+        };
+        if !self.is_dirty() {
+            if self.recovery_written.take().is_some() {
+                let _ = std::fs::remove_file(&file);
+            }
+            return;
+        }
+        let source = self.source();
+        let throttled = !force
+            && self
+                .last_recovery_write
+                .is_some_and(|at| now.duration_since(at) < RECOVERY_INTERVAL);
+        if self.recovery_written.as_deref() == Some(source.as_str()) || throttled {
+            return;
+        }
+        let snapshot = recovery::Snapshot {
+            path: self.document.path().map(Path::to_path_buf),
+            pid: std::process::id(),
+            saved_at: recovery::now_secs(),
+            source,
+        };
+        match recovery::write(&file, &snapshot) {
+            Ok(()) => {
+                self.recovery_written = Some(snapshot.source);
+                self.last_recovery_write = Some(now);
+            }
+            Err(e) => {
+                self.set_status(format!("Recovery off: {e}"), true);
+                self.recovery_dir = None;
+            }
+        }
+    }
+
+    /// Offer a dead session's unsaved edits for the active file.
+    pub(crate) fn offer_recovery(&mut self) {
+        let (Some(dir), Some(path)) = (
+            self.recovery_dir.clone(),
+            self.document.path().map(Path::to_path_buf),
+        ) else {
+            return;
+        };
+        let Some((file, snapshot)) = recovery::orphans(&dir)
+            .into_iter()
+            .find(|(_, s)| s.path.as_deref() == Some(path.as_path()))
+        else {
+            return;
+        };
+        if snapshot.source == self.document.saved_source() {
+            let _ = std::fs::remove_file(&file);
+            return;
+        }
+        let age = workspace::format_age(recovery::now_secs().saturating_sub(snapshot.saved_at));
+        self.pending_recovery = Some((file, snapshot.source));
+        self.prompt = Some(Prompt::Confirm {
+            kind: ConfirmKind::Recover,
+            selected: 0,
+            message: format!("Recover unsaved edits from {age} ago?"),
+            pending: None,
+        });
+    }
+
+    /// `--recover N` for an untitled draft: start dirty with its text.
+    pub(crate) fn restore_draft(&mut self, source: &str) {
+        self.editor = build_editor(source, self.wrap);
+        self.set_status("Restored an unsaved draft — save to keep it", false);
+    }
+
+    /// Normal exit: every buffer was saved or discarded, so drop this process's files.
+    pub(crate) fn remove_recovery_files(&self) {
+        let paths = std::iter::once(self.document.path())
+            .chain(self.parked.iter().map(|p| p.document.path()));
+        for path in paths {
+            if let Some(file) = self.recovery_file(path) {
+                let _ = std::fs::remove_file(file);
+            }
         }
     }
 
@@ -317,6 +422,7 @@ impl App {
         std::mem::swap(&mut self.disk_badge, &mut p.disk_badge);
         std::mem::swap(&mut self.follow, &mut p.follow);
         std::mem::swap(&mut self.baseline, &mut p.baseline);
+        std::mem::swap(&mut self.recovery_written, &mut p.recovery_written);
         self.change_cache.replace(None);
         self.change_index = None;
         self.scroll_queue.clear();
@@ -326,6 +432,7 @@ impl App {
 
     /// Show parked buffer `i`; the previously active buffer becomes `parked[0]`.
     fn switch_to(&mut self, i: usize) {
+        self.write_recovery(Instant::now(), true);
         let mut p = self.parked.remove(i);
         self.swap_active(&mut p);
         self.parked.insert(0, p);
@@ -341,6 +448,7 @@ impl App {
             disk_badge: None,
             follow,
             baseline: None,
+            recovery_written: None,
         });
     }
 
@@ -364,6 +472,7 @@ impl App {
         let document = Document::open(self.root.clone(), Some(typed), !self.read_only)?;
         self.add_buffer(document);
         self.switch_to(self.parked.len() - 1);
+        self.offer_recovery();
         Ok(())
     }
 
@@ -998,6 +1107,15 @@ impl App {
             (ConfirmKind::Overwrite, _) => {
                 self.set_status("Save cancelled — file not overwritten", false)
             }
+            (ConfirmKind::Recover, choice) => {
+                if let Some((file, source)) = self.pending_recovery.take() {
+                    if choice == "Restore" {
+                        self.editor = build_editor(&source, self.wrap);
+                        self.set_status("Restored unsaved edits — save to keep them", false);
+                    }
+                    let _ = std::fs::remove_file(file);
+                }
+            }
             _ => {}
         }
     }
@@ -1072,8 +1190,13 @@ impl App {
 
     fn commit(&mut self, ticket: SaveTicket, purpose: SavePurpose) {
         let source = self.source();
+        let old_file = self.recovery_file(self.document.path());
         match self.document.commit_save(ticket, &source) {
             Ok(()) => {
+                if let Some(file) = old_file {
+                    let _ = std::fs::remove_file(file);
+                }
+                self.recovery_written = None;
                 self.disk_badge = None;
                 self.set_status(format!("Saved {}", self.doc_label()), false);
                 if purpose == SavePurpose::Quit {
@@ -1166,6 +1289,7 @@ impl App {
     /// Poll the file on disk and expire status messages.
     pub(crate) fn tick(&mut self, now: Instant) {
         self.pump_stdin();
+        self.write_recovery(now, false);
         if let Some(status) = &mut self.status {
             match status.shown_at {
                 None => status.shown_at = Some(now),
@@ -1840,6 +1964,59 @@ mod tests {
         );
         assert_eq!(t.app.editor.cursor(), (2, 0), "and jumps to its #anchor");
         assert_eq!(t.app.buffer_counts(), (2, 0));
+        Ok(())
+    }
+
+    #[test]
+    fn writes_and_offers_recovery() -> R {
+        let (_g, root) = fixture()?;
+        let dir = root.join("rec");
+        fs::write(root.join("n.md"), "disk\n")?;
+        let mut t = T::new(&root, Some("n.md"), false);
+        t.app.set_recovery_dir(Some(dir.clone()));
+        let file = recovery::file_for(&dir, t.app.document.path(), std::process::id());
+        let saved = |f: &Path| recovery::read(f).map(|s| s.source);
+        t.typed("x");
+        let now = Instant::now();
+        t.app.tick(now);
+        assert_eq!(saved(&file), Some("xdisk\n".into()));
+        t.typed("y");
+        t.app.tick(now + Duration::from_millis(500));
+        assert_eq!(
+            saved(&file),
+            Some("xdisk\n".into()),
+            "throttled to every 2 s"
+        );
+        t.app.tick(now + Duration::from_secs(3));
+        assert_eq!(saved(&file), Some("xydisk\n".into()));
+        t.send(ctrl('s'));
+        t.app.tick(now + Duration::from_secs(6));
+        assert!(!file.exists(), "a clean buffer keeps no recovery file");
+
+        let orphan = dir.join("orphan.md");
+        recovery::write(
+            &orphan,
+            &recovery::Snapshot {
+                path: t.app.document.path().map(Path::to_path_buf),
+                pid: 999_999,
+                saved_at: recovery::now_secs(),
+                source: "lost work\n".into(),
+            },
+        )?;
+        let mut t = T::new(&root, Some("n.md"), false);
+        t.app.set_recovery_dir(Some(dir.clone()));
+        t.app.offer_recovery();
+        assert!(matches!(
+            t.app.prompt(),
+            Some(Prompt::Confirm {
+                kind: ConfirmKind::Recover,
+                ..
+            })
+        ));
+        t.send(k(KeyCode::Esc));
+        assert_eq!(t.app.source(), "lost work\n", "Esc restores");
+        assert!(t.app.is_dirty());
+        assert!(!orphan.exists());
         Ok(())
     }
 }

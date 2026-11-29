@@ -322,6 +322,9 @@ pub(crate) fn run(mut app: App, home: Option<PathBuf>) -> io::Result<()> {
     );
     let result = event_loop(&mut terminal, &mut app, home);
     restore_terminal();
+    if result.is_ok() && app.should_exit() {
+        app.remove_recovery_files();
+    }
     result
 }
 
@@ -641,6 +644,7 @@ fn draw_prompt(frame: &mut Frame<'_>, prompt: &Prompt, home: Option<&Path>) {
                 ConfirmKind::Quit => "Unsaved changes",
                 ConfirmKind::Overwrite => "Overwrite?",
                 ConfirmKind::Reload => "Reload?",
+                ConfirmKind::Recover => "Recover?",
             };
             (
                 title,

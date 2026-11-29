@@ -9,6 +9,8 @@ Usage:
                      Open each PATH read-only with live reload
   mdedit --view DIR  Browse DIR read-only, starting in the file picker
   mdedit --view -    Read Markdown from stdin as it arrives (cmd | mdedit --view -)
+  mdedit --recover   List unsaved work from crashed sessions
+  mdedit --recover N Reopen entry N from that list
   mdedit -h, --help  Print this help
   mdedit -V, --version
 
@@ -25,6 +27,7 @@ pub(crate) enum Launch {
     Edit(Vec<PathBuf>),
     View(Vec<PathBuf>),
     ViewStdin,
+    Recover(Option<usize>),
 }
 
 pub(crate) fn parse_args(args: impl IntoIterator<Item = OsString>) -> Result<Launch, String> {
@@ -43,6 +46,24 @@ pub(crate) fn parse_args(args: impl IntoIterator<Item = OsString>) -> Result<Lau
             }
             return Ok(launch);
         }
+    }
+    if first == "--recover" {
+        args.next();
+        let choice = match args.next() {
+            None => None,
+            Some(arg) => Some(
+                arg.to_str()
+                    .and_then(|s| s.parse::<usize>().ok())
+                    .filter(|n| *n >= 1)
+                    .ok_or_else(|| {
+                        format!("--recover expects an entry number, got {}", arg.display())
+                    })?,
+            ),
+        };
+        if args.next().is_some() {
+            return Err("--recover takes at most one number".into());
+        }
+        return Ok(Launch::Recover(choice));
     }
     let view = first == "--view";
     if view {
@@ -101,6 +122,11 @@ mod tests {
             parse_args(["--view".into(), "-".into()]),
             Ok(Launch::ViewStdin)
         );
+        assert_eq!(parse_args(["--recover".into()]), Ok(Launch::Recover(None)));
+        assert_eq!(
+            parse_args(["--recover".into(), "2".into()]),
+            Ok(Launch::Recover(Some(2)))
+        );
         assert_eq!(parse_args(["--help".into()]), Ok(Launch::Help));
         assert_eq!(parse_args(["--version".into()]), Ok(Launch::Version));
         assert_eq!(parse_args(["-V".into()]), Ok(Launch::Version));
@@ -114,6 +140,7 @@ mod tests {
     fn rejects_invalid_arguments() {
         assert!(parse_args(["--view".into()]).is_err());
         assert!(parse_args(["--unknown".into()]).is_err());
+        assert!(parse_args(["--recover".into(), "x".into()]).is_err());
         assert!(
             parse_args(["a.md".into(), "-".into()]).is_err(),
             "stdin only with --view"
