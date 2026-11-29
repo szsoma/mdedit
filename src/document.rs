@@ -232,7 +232,6 @@ impl Document {
         Ok(doc)
     }
 
-    #[cfg(test)]
     pub(crate) fn launch_dir(&self) -> &Path {
         &self.launch_dir
     }

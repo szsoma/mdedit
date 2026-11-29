@@ -100,6 +100,9 @@ struct Preview {
     headings: Vec<usize>,
     offset: usize,
     max_offset: usize,
+    /// The buffer `offset` belongs to, and the saved offsets of the others.
+    key: Option<PathBuf>,
+    offsets: std::collections::HashMap<Option<PathBuf>, usize>,
 }
 
 impl Preview {
@@ -113,6 +116,8 @@ impl Preview {
             headings: Vec::new(),
             offset: 0,
             max_offset: 0,
+            key: None,
+            offsets: std::collections::HashMap::new(),
         }
     }
 
@@ -413,6 +418,12 @@ fn draw_preview(
     source: &str,
     scrolls: &[PreviewScroll],
 ) {
+    let key = app.document.path().map(Path::to_path_buf);
+    if preview.key != key {
+        let old = std::mem::replace(&mut preview.key, key.clone());
+        preview.offsets.insert(old, preview.offset);
+        preview.offset = preview.offsets.get(&key).copied().unwrap_or(0);
+    }
     preview.refresh(source, area.width);
     let paragraph = Paragraph::new(preview.text.clone()).wrap(Wrap { trim: false });
     let rows = paragraph.line_count(area.width);
@@ -464,6 +475,15 @@ fn draw_header(frame: &mut Frame<'_>, area: Rect, app: &App) {
     ];
     if app.is_dirty() {
         spans.push(Span::raw(" ●").fg(Color::Yellow));
+    }
+    let (open, unsaved) = app.buffer_counts();
+    if open > 1 {
+        let unsaved = if unsaved > 0 {
+            format!(" · {unsaved} unsaved")
+        } else {
+            String::new()
+        };
+        spans.push(Span::raw(format!("  [{open} open{unsaved}]")).fg(Color::DarkGray));
     }
     match app.disk_badge() {
         Some(DiskState::Changed) => spans.push(
@@ -1134,6 +1154,29 @@ mod tests {
         v.app.tick(Instant::now() + Duration::from_secs(1));
         let text = screen(v.draw());
         assert!(text.contains("Δ +1 −0"), "{text}");
+        Ok(())
+    }
+
+    #[test]
+    fn keeps_scroll_per_buffer() -> R {
+        let (_g, root) = fixture()?;
+        let long = "word ".repeat(400);
+        fs::write(root.join("a.md"), &long)?;
+        fs::write(root.join("b.md"), &long)?;
+        let mut t = T::new(&root, Some("a.md"), true, None, 40, 10);
+        t.app
+            .add_buffer(Document::open(root.clone(), Some("b.md".into()), false)?);
+        t.key(KeyCode::PageDown);
+        t.draw();
+        let a_offset = t.preview.offset;
+        assert!(a_offset > 0);
+        t.app.open_path(&root.join("b.md"))?;
+        let text = screen(t.draw());
+        assert_eq!(t.preview.offset, 0);
+        assert!(text.contains("[2 open]"), "{text}");
+        t.app.open_path(&root.join("a.md"))?;
+        t.draw();
+        assert_eq!(t.preview.offset, a_offset);
         Ok(())
     }
 }

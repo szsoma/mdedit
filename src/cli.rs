@@ -3,8 +3,9 @@ use std::{ffi::OsString, path::PathBuf};
 pub(crate) const USAGE: &str = "\
 Usage:
   mdedit             Open a blank draft (first save goes to the current folder)
-  mdedit PATH        Edit PATH, creating it on first save if it does not exist
-  mdedit --view PATH Open PATH read-only with live reload
+  mdedit PATH...     Edit each PATH, creating it on first save if it does not exist
+  mdedit --view PATH...
+                     Open each PATH read-only with live reload
   mdedit --view -    Read Markdown from stdin as it arrives (cmd | mdedit --view -)
   mdedit -h, --help  Print this help
   mdedit -V, --version
@@ -19,40 +20,59 @@ and drops extended attributes.";
 pub(crate) enum Launch {
     Help,
     Version,
-    Edit(Option<PathBuf>),
-    View(PathBuf),
+    Edit(Vec<PathBuf>),
+    View(Vec<PathBuf>),
     ViewStdin,
 }
 
 pub(crate) fn parse_args(args: impl IntoIterator<Item = OsString>) -> Result<Launch, String> {
-    let mut args = args.into_iter();
-    let Some(first) = args.next() else {
-        return Ok(Launch::Edit(None));
+    let mut args = args.into_iter().peekable();
+    let Some(first) = args.peek().cloned() else {
+        return Ok(Launch::Edit(Vec::new()));
     };
-    let launch = if first == "--help" || first == "-h" {
-        Launch::Help
-    } else if first == "--version" || first == "-V" {
-        Launch::Version
-    } else if first == "--view" || first == "--" {
-        let path = args
-            .next()
-            .ok_or_else(|| format!("{} requires a path", first.display()))?;
-        if first == "--view" && path == "-" {
-            Launch::ViewStdin
-        } else if first == "--view" {
-            Launch::View(path.into())
-        } else {
-            Launch::Edit(Some(path.into()))
+    for (flags, launch) in [
+        (["--help", "-h"], Launch::Help),
+        (["--version", "-V"], Launch::Version),
+    ] {
+        if flags.iter().any(|f| first == *f) {
+            args.next();
+            if args.next().is_some() {
+                return Err(format!("{} takes no other arguments", first.display()));
+            }
+            return Ok(launch);
         }
-    } else if first.as_encoded_bytes().starts_with(b"-") {
-        return Err(format!("unknown option {}", first.display()));
-    } else {
-        Launch::Edit(Some(first.into()))
-    };
-    if args.next().is_some() {
-        return Err("expected one document path".into());
     }
-    Ok(launch)
+    let view = first == "--view";
+    if view {
+        args.next();
+    }
+    let mut paths = Vec::new();
+    let mut options_done = false;
+    for arg in args {
+        if !options_done && arg == "--" {
+            options_done = true;
+            continue;
+        }
+        if !options_done && arg != "-" && arg.as_encoded_bytes().starts_with(b"-") {
+            return Err(format!("unknown option {}", arg.display()));
+        }
+        paths.push(PathBuf::from(arg));
+    }
+    if view && paths.is_empty() {
+        return Err("--view requires a path".into());
+    }
+    if paths.iter().any(|p| p.as_os_str() == "-") {
+        return if view && paths.len() == 1 {
+            Ok(Launch::ViewStdin)
+        } else {
+            Err("- (stdin) works only as `mdedit --view -`".into())
+        };
+    }
+    Ok(if view {
+        Launch::View(paths)
+    } else {
+        Launch::Edit(paths)
+    })
 }
 
 #[cfg(test)]
@@ -61,14 +81,19 @@ mod tests {
 
     #[test]
     fn parses_launch_modes() {
-        assert_eq!(parse_args([]), Ok(Launch::Edit(None)));
+        let p = |v: &[&str]| v.iter().map(PathBuf::from).collect::<Vec<_>>();
+        assert_eq!(parse_args([]), Ok(Launch::Edit(vec![])));
         assert_eq!(
             parse_args(["notes.md".into()]),
-            Ok(Launch::Edit(Some("notes.md".into())))
+            Ok(Launch::Edit(p(&["notes.md"])))
+        );
+        assert_eq!(
+            parse_args(["a.md".into(), "b.md".into()]),
+            Ok(Launch::Edit(p(&["a.md", "b.md"])))
         );
         assert_eq!(
             parse_args(["--view".into(), "README.md".into()]),
-            Ok(Launch::View("README.md".into()))
+            Ok(Launch::View(p(&["README.md"])))
         );
         assert_eq!(
             parse_args(["--view".into(), "-".into()]),
@@ -79,7 +104,7 @@ mod tests {
         assert_eq!(parse_args(["-V".into()]), Ok(Launch::Version));
         assert_eq!(
             parse_args(["--".into(), "-notes.md".into()]),
-            Ok(Launch::Edit(Some("-notes.md".into())))
+            Ok(Launch::Edit(p(&["-notes.md"])))
         );
     }
 
@@ -87,6 +112,11 @@ mod tests {
     fn rejects_invalid_arguments() {
         assert!(parse_args(["--view".into()]).is_err());
         assert!(parse_args(["--unknown".into()]).is_err());
-        assert!(parse_args(["one.md".into(), "two.md".into()]).is_err());
+        assert!(
+            parse_args(["a.md".into(), "-".into()]).is_err(),
+            "stdin only with --view"
+        );
+        assert!(parse_args(["--view".into(), "-".into(), "a.md".into()]).is_err());
+        assert!(parse_args(["--help".into(), "x".into()]).is_err());
     }
 }

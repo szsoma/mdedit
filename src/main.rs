@@ -41,20 +41,28 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    let (path, read_only, from_stdin) = match launch {
-        cli::Launch::Edit(path) => (path, false, false),
-        cli::Launch::View(path) => (Some(path), true, false),
-        cli::Launch::ViewStdin => (None, true, true),
+    let (paths, read_only, from_stdin) = match launch {
+        cli::Launch::Edit(paths) => (paths, false, false),
+        cli::Launch::View(paths) => (paths, true, false),
+        cli::Launch::ViewStdin => (Vec::new(), true, true),
         cli::Launch::Help | cli::Launch::Version => unreachable!(),
     };
-    // Open the document first so file errors win over the terminal check.
-    let document = match Document::open(launch_dir, path, !read_only) {
-        Ok(doc) => doc,
-        Err(error) => {
-            eprintln!("mdedit: {error}");
-            return ExitCode::FAILURE;
-        }
+    // Open every document first so file errors win over the terminal check.
+    let targets: Vec<Option<std::path::PathBuf>> = if paths.is_empty() {
+        vec![None]
+    } else {
+        paths.into_iter().map(Some).collect()
     };
+    let mut documents = Vec::new();
+    for target in targets {
+        match Document::open(launch_dir.clone(), target, !read_only) {
+            Ok(doc) => documents.push(doc),
+            Err(error) => {
+                eprintln!("mdedit: {error}");
+                return ExitCode::FAILURE;
+            }
+        }
+    }
     // With stdin piped, crossterm reads keys from /dev/tty instead.
     let input_ok = if from_stdin {
         std::fs::File::open("/dev/tty").is_ok()
@@ -65,12 +73,19 @@ fn main() -> ExitCode {
         eprintln!("mdedit: an interactive terminal is required for input and output");
         return ExitCode::FAILURE;
     }
-    let mut app = app::App::new(document, read_only, Box::new(clipboard::Pbcopy));
+    let mut documents = documents.into_iter();
+    let Some(first) = documents.next() else {
+        unreachable!("at least one target is opened");
+    };
+    let mut app = app::App::new(first, read_only, Box::new(clipboard::Pbcopy));
     let home = document::home_dir();
     let xdg = env::var_os("XDG_CONFIG_HOME").map(std::path::PathBuf::from);
     let (config, warning) =
         config::load(config::config_path(xdg.as_deref(), home.as_deref()).as_deref());
     app.apply_config(config, warning);
+    for doc in documents {
+        app.add_buffer(doc);
+    }
     if from_stdin {
         app.attach_stdin(stdin::StdinStream::spawn());
     }

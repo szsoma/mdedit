@@ -168,6 +168,21 @@ pub(crate) struct Status {
     shown_at: Option<Instant>,
 }
 
+/// An inactive buffer. The active one lives in `App`'s own fields.
+struct Parked {
+    document: Document,
+    editor: TextArea<'static>,
+    disk_badge: Option<DiskState>,
+    follow: bool,
+    baseline: Option<String>,
+}
+
+impl Parked {
+    fn is_dirty(&self) -> bool {
+        self.editor.lines().join("\n") != self.document.saved_source()
+    }
+}
+
 pub(crate) struct App {
     pub(crate) editor: TextArea<'static>,
     pub(crate) document: Document,
@@ -191,6 +206,11 @@ pub(crate) struct App {
     pub(crate) baseline: Option<String>,
     change_cache: std::cell::RefCell<Option<(String, Vec<Hunk>)>>,
     change_index: Option<usize>,
+    /// Workspace root: where the file picker looks and relative links resolve from.
+    #[allow(dead_code)] // Used by the file picker in the next commit.
+    pub(crate) root: PathBuf,
+    /// Inactive buffers, most recently used first.
+    parked: Vec<Parked>,
 }
 
 fn ctrl_char(key: &KeyEvent, c: char) -> bool {
@@ -253,6 +273,7 @@ fn list_continuation(line: &str) -> Option<(String, usize)> {
 impl App {
     pub(crate) fn new(document: Document, read_only: bool, clipboard: Box<dyn Clipboard>) -> Self {
         let editor = build_editor(document.saved_source(), WrapMode::WordOrGlyph);
+        let root = document.launch_dir().to_path_buf();
         App {
             editor,
             document,
@@ -279,7 +300,113 @@ impl App {
             baseline: None,
             change_cache: std::cell::RefCell::new(None),
             change_index: None,
+            root,
+            parked: Vec::new(),
         }
+    }
+
+    #[allow(dead_code)] // Used by the file picker in the next commit.
+    pub(crate) fn set_root(&mut self, root: PathBuf) {
+        self.root = root;
+    }
+
+    fn swap_active(&mut self, p: &mut Parked) {
+        std::mem::swap(&mut self.document, &mut p.document);
+        std::mem::swap(&mut self.editor, &mut p.editor);
+        std::mem::swap(&mut self.disk_badge, &mut p.disk_badge);
+        std::mem::swap(&mut self.follow, &mut p.follow);
+        std::mem::swap(&mut self.baseline, &mut p.baseline);
+        self.change_cache.replace(None);
+        self.change_index = None;
+        self.scroll_queue.clear();
+        // Check the newly shown file on the next tick.
+        self.last_poll = None;
+    }
+
+    /// Show parked buffer `i`; the previously active buffer becomes `parked[0]`.
+    fn switch_to(&mut self, i: usize) {
+        let mut p = self.parked.remove(i);
+        self.swap_active(&mut p);
+        self.parked.insert(0, p);
+    }
+
+    /// Park another buffer behind the active one (launch order).
+    pub(crate) fn add_buffer(&mut self, document: Document) {
+        let editor = build_editor(document.saved_source(), self.wrap);
+        let follow = self.read_only && self.config.follow;
+        self.parked.push(Parked {
+            document,
+            editor,
+            disk_badge: None,
+            follow,
+            baseline: None,
+        });
+    }
+
+    /// Show `path`, an existing file, opening it as a new buffer if needed.
+    #[cfg_attr(not(test), allow(dead_code))] // Used by the file picker in the next commit.
+    pub(crate) fn open_path(&mut self, path: &Path) -> std::io::Result<()> {
+        let canonical = path.canonicalize()?;
+        if self.document.path() == Some(canonical.as_path()) {
+            return Ok(());
+        }
+        if let Some(i) = self
+            .parked
+            .iter()
+            .position(|p| p.document.path() == Some(canonical.as_path()))
+        {
+            self.switch_to(i);
+            return Ok(());
+        }
+        let typed = path
+            .strip_prefix(&self.root)
+            .map_or_else(|_| path.to_path_buf(), Path::to_path_buf);
+        let document = Document::open(self.root.clone(), Some(typed), !self.read_only)?;
+        self.add_buffer(document);
+        self.switch_to(self.parked.len() - 1);
+        Ok(())
+    }
+
+    /// (open buffers, buffers with unsaved edits)
+    pub(crate) fn buffer_counts(&self) -> (usize, usize) {
+        let parked_dirty = if self.read_only {
+            0
+        } else {
+            self.parked.iter().filter(|p| p.is_dirty()).count()
+        };
+        (
+            1 + self.parked.len(),
+            usize::from(self.is_dirty()) + parked_dirty,
+        )
+    }
+
+    /// Walk buffers with unsaved edits, asking Save / Discard / Cancel for each, then exit.
+    fn begin_quit(&mut self) {
+        if !self.is_dirty()
+            && !self.read_only
+            && let Some(i) = self.parked.iter().position(Parked::is_dirty)
+        {
+            self.switch_to(i);
+        }
+        if !self.is_dirty() {
+            self.exit = true;
+            return;
+        }
+        let (_, unsaved) = self.buffer_counts();
+        let message = if unsaved > 1 {
+            format!(
+                "Save changes to {}? ({unsaved} files unsaved)",
+                self.doc_label()
+            )
+        } else {
+            "Save changes before quitting?".into()
+        };
+        self.prompt = Some(Prompt::Confirm {
+            kind: ConfirmKind::Quit,
+            selected: ConfirmKind::Quit.cancel_index(),
+            message,
+            pending: None,
+        });
     }
 
     pub(crate) fn attach_stdin(&mut self, stream: StdinStream) {
@@ -544,16 +671,7 @@ impl App {
                 };
             }
         } else if ctrl_char(key, 'q') {
-            if self.is_dirty() {
-                self.prompt = Some(Prompt::Confirm {
-                    kind: ConfirmKind::Quit,
-                    selected: ConfirmKind::Quit.cancel_index(),
-                    message: "Save changes before quitting?".into(),
-                    pending: None,
-                });
-            } else {
-                self.exit = true;
-            }
+            self.begin_quit();
         } else if key.code == KeyCode::F(5) || ctrl_char(key, 'n') {
             self.navigate();
         } else if ctrl_char(key, 'g') || key.code == KeyCode::F(1) {
@@ -803,7 +921,10 @@ impl App {
     ) {
         match (kind, kind.options()[choice]) {
             (ConfirmKind::Quit, "Save") => self.save(SavePurpose::Quit),
-            (ConfirmKind::Quit, "Discard") => self.exit = true,
+            (ConfirmKind::Quit, "Discard") => {
+                self.editor = build_editor(self.document.saved_source(), self.wrap);
+                self.begin_quit();
+            }
             (ConfirmKind::Overwrite, "Overwrite") => {
                 if let Some((ticket, purpose)) = pending {
                     self.commit(ticket, purpose);
@@ -892,7 +1013,7 @@ impl App {
                 self.disk_badge = None;
                 self.set_status(format!("Saved {}", self.doc_label()), false);
                 if purpose == SavePurpose::Quit {
-                    self.exit = true;
+                    self.begin_quit();
                 }
             }
             Err(e) => self.set_status(format!("Not saved: {e}"), true),
@@ -1566,6 +1687,66 @@ mod tests {
         assert!(t.app.prompt().is_none());
         assert!(t.app.changes().is_empty());
         assert!(t.status().contains("seen"), "{}", t.status());
+        Ok(())
+    }
+
+    #[test]
+    fn switches_buffers_and_walks_quit() -> R {
+        let (_g, root) = fixture()?;
+        fs::write(root.join("a.md"), "a\n")?;
+        fs::write(root.join("b.md"), "b\n")?;
+        let mut t = T::new(&root, Some("a.md"), false);
+        t.app
+            .add_buffer(Document::open(root.clone(), Some("b.md".into()), true)?);
+        assert_eq!(t.app.buffer_counts(), (2, 0));
+        t.typed("1");
+        t.app.open_path(&root.join("b.md"))?;
+        assert_eq!(t.app.source(), "b\n");
+        t.typed("2");
+        t.app.open_path(&root.join("a.md"))?;
+        assert_eq!(t.app.source(), "1a\n", "unsaved edits survive a switch");
+        t.send(ctrl('z'));
+        assert_eq!(t.app.source(), "a\n", "so does undo history");
+        t.send(ctrl('y'));
+        assert_eq!(t.app.buffer_counts(), (2, 2));
+
+        t.send(ctrl('q'));
+        match t.app.prompt() {
+            Some(Prompt::Confirm { message, .. }) => {
+                assert!(message.contains("2 files unsaved"), "{message}")
+            }
+            other => panic!("{other:?}"),
+        }
+        t.typed("s");
+        assert!(!t.app.should_exit());
+        assert_eq!(fs::read_to_string(root.join("a.md"))?, "1a\n");
+        assert_eq!(
+            t.app.source(),
+            "2b\n",
+            "moves on to the next unsaved buffer"
+        );
+        t.typed("d");
+        assert!(t.app.should_exit());
+        assert_eq!(fs::read_to_string(root.join("b.md"))?, "b\n");
+        Ok(())
+    }
+
+    #[test]
+    fn inactive_buffer_reloads_when_shown() -> R {
+        let (_g, root) = fixture()?;
+        fs::write(root.join("a.md"), "a\n")?;
+        fs::write(root.join("b.md"), "b\n")?;
+        let mut t = T::new(&root, Some("a.md"), true);
+        t.app
+            .add_buffer(Document::open(root.clone(), Some("b.md".into()), false)?);
+        let now = Instant::now();
+        t.app.open_path(&root.join("b.md"))?;
+        t.app.tick(now);
+        fs::write(root.join("a.md"), "A\n")?;
+        t.app.open_path(&root.join("a.md"))?;
+        t.app.tick(now);
+        assert_eq!(t.app.source(), "A\n");
+        assert_eq!(t.app.changes().len(), 1, "the agent's edit shows as unseen");
         Ok(())
     }
 }
