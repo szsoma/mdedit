@@ -16,6 +16,8 @@ use crate::{
     clipboard::Clipboard,
     config::{Config, StartLayout},
     document::{self, DiskState, Document, SavePreparation, SaveTicket},
+    navigator::{NavAction, NavTab, Navigator},
+    outline::{self, Outline},
     stdin::StdinStream,
 };
 
@@ -66,7 +68,7 @@ pub(crate) struct LineField {
 }
 
 impl LineField {
-    fn new(text: impl Into<String>) -> Self {
+    pub(crate) fn new(text: impl Into<String>) -> Self {
         let text = text.into();
         let cursor = text.chars().count();
         Self { text, cursor }
@@ -79,7 +81,7 @@ impl LineField {
             .map_or(self.text.len(), |(i, _)| i)
     }
 
-    fn insert(&mut self, s: &str) {
+    pub(crate) fn insert(&mut self, s: &str) {
         let s: String = s.chars().filter(|c| !c.is_control()).collect();
         let at = self.byte_at(self.cursor);
         self.text.insert_str(at, &s);
@@ -87,7 +89,7 @@ impl LineField {
     }
 
     /// Returns true when the key was a field-editing key.
-    fn handle(&mut self, key: &KeyEvent) -> bool {
+    pub(crate) fn handle(&mut self, key: &KeyEvent) -> bool {
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         let len = self.text.chars().count();
         match key.code {
@@ -156,6 +158,7 @@ pub(crate) enum Prompt {
         field: LineField,
     },
     Help,
+    Navigator(Navigator),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -416,6 +419,7 @@ impl App {
             Some(Prompt::Path { field, .. } | Prompt::Find { field }) => {
                 field.insert(&text.replace('\n', " "))
             }
+            Some(Prompt::Navigator(nav)) => nav.filter.insert(&text.replace('\n', " ")),
             Some(_) => {}
             None if editable => {
                 self.editor.insert_str(text);
@@ -472,7 +476,6 @@ impl App {
         self.queue_scroll(PreviewScroll::ToRow(row));
     }
 
-    #[cfg_attr(not(test), allow(dead_code))] // Used by the Navigator in the next commit.
     pub(crate) fn jump_to_heading(&mut self, index: usize, row: usize) {
         self.editor.cancel_selection();
         self.editor.move_cursor(CursorMove::Jump(to_u16(row), 0));
@@ -499,6 +502,11 @@ impl App {
             self.exit = true;
         } else if ctrl_char(&key, 'g') || key.code == KeyCode::F(1) {
             self.prompt = Some(Prompt::Help);
+        } else if key.code == KeyCode::F(5)
+            || ctrl_char(&key, 'n')
+            || (plain(&key) && key.code == KeyCode::Char('o'))
+        {
+            self.open_navigator(NavTab::Outline);
         } else if let Some(intent) = Self::scroll_intent(&key, true) {
             self.queue_scroll(intent);
         }
@@ -531,6 +539,8 @@ impl App {
             } else {
                 self.exit = true;
             }
+        } else if key.code == KeyCode::F(5) || ctrl_char(key, 'n') {
+            self.navigate();
         } else if ctrl_char(key, 'g') || key.code == KeyCode::F(1) {
             self.prompt = Some(Prompt::Help);
         } else if ctrl_char(key, 'f') {
@@ -559,6 +569,47 @@ impl App {
             return false;
         }
         true
+    }
+
+    pub(crate) fn outline(&self) -> Outline {
+        outline::parse(&self.source())
+    }
+
+    fn open_navigator(&mut self, tab: NavTab) {
+        self.prompt = Some(Prompt::Navigator(Navigator::new(tab)));
+    }
+
+    /// Ctrl+N: follow the link under the cursor, or open the Navigator.
+    fn navigate(&mut self) {
+        let outline = self.outline();
+        let (row, col) = (self.editor.cursor().0, self.editor.cursor().1);
+        let link = outline
+            .links
+            .iter()
+            .find(|l| l.row == row && l.start <= col && col < l.end);
+        match link {
+            Some(link) => self.follow_link(&link.dest.clone(), &outline),
+            None => self.open_navigator(NavTab::Outline),
+        }
+    }
+
+    fn follow_link(&mut self, dest: &str, outline: &Outline) {
+        if let Some(anchor) = dest.strip_prefix('#') {
+            self.jump_to_anchor(anchor, outline);
+            return;
+        }
+        match self.clipboard.copy(dest) {
+            Ok(()) => self.set_status(format!("Link copied: {dest}"), false),
+            Err(e) => self.set_status(format!("Clipboard unavailable: {e}"), true),
+        }
+    }
+
+    fn jump_to_anchor(&mut self, anchor: &str, outline: &Outline) {
+        let anchor = anchor.to_lowercase();
+        match outline.headings.iter().position(|h| h.anchor == anchor) {
+            Some(i) => self.jump_to_heading(i, outline.headings[i].row),
+            None => self.set_status(format!("No heading #{anchor}"), true),
+        }
     }
 
     fn copy_selection(&mut self, cut: bool) {
@@ -624,6 +675,14 @@ impl App {
         };
         match prompt {
             Prompt::Help => {}
+            Prompt::Navigator(mut nav) => {
+                let outline = self.outline();
+                match nav.handle(&key, &outline) {
+                    NavAction::Stay => self.prompt = Some(Prompt::Navigator(nav)),
+                    NavAction::Close => {}
+                    NavAction::JumpHeading(i) => self.jump_to_heading(i, outline.headings[i].row),
+                }
+            }
             Prompt::Path {
                 purpose,
                 base,
@@ -863,6 +922,7 @@ mod tests {
     use crate::config::{Config, StartLayout};
     use crate::stdin::StdinStream;
     use crate::{clipboard::testing::Recorder, document::tests::fixture};
+    use ratatui_textarea::CursorMove;
     use std::fs;
 
     type R = Result<(), Box<dyn std::error::Error>>;
@@ -1294,6 +1354,44 @@ mod tests {
         assert_eq!(t.app.source(), "# Live\n- one\n- two\n");
         assert_eq!(t.app.title(), "stdin");
         assert!(!t.app.is_dirty());
+        Ok(())
+    }
+
+    #[test]
+    fn navigator_jumps_and_links_follow() -> R {
+        let (_g, root) = fixture()?;
+        let src =
+            "See [b](#beta-part) or [site](https://x.dev).\n\n# Alpha\n\n## Beta part\ntext\n";
+        fs::write(root.join("o.md"), src)?;
+        let mut t = T::new(&root, Some("o.md"), false);
+        t.send(ctrl('n'));
+        assert!(matches!(t.app.prompt(), Some(Prompt::Navigator(_))));
+        t.typed("bet").send(k(KeyCode::Enter));
+        assert!(t.app.prompt().is_none());
+        assert_eq!(t.app.editor.cursor(), (4, 0));
+
+        // Cursor inside an anchor link: Ctrl+N follows it instead of opening the Navigator.
+        t.app.editor.move_cursor(CursorMove::Jump(0, 6));
+        t.send(ctrl('n'));
+        assert!(t.app.prompt().is_none());
+        assert_eq!(t.app.editor.cursor(), (4, 0));
+
+        // External link: copied to the clipboard.
+        t.app.editor.move_cursor(CursorMove::Jump(0, 26));
+        t.send(ctrl('n'));
+        assert_eq!(
+            t.clip.0.borrow().last().map(String::as_str),
+            Some("https://x.dev")
+        );
+        assert!(t.status().contains("Link copied"), "{}", t.status());
+
+        t.send(k(KeyCode::F(5))).send(k(KeyCode::Esc));
+        assert!(t.app.prompt().is_none());
+        assert_eq!(t.app.source(), src);
+
+        let mut v = T::new(&root, Some("o.md"), true);
+        v.send(k(KeyCode::Char('o')));
+        assert!(matches!(v.app.prompt(), Some(Prompt::Navigator(_))));
         Ok(())
     }
 }

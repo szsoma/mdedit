@@ -22,6 +22,7 @@ use ratatui::{
 use crate::{
     app::{App, ConfirmKind, Focus, Layout, LineField, PreviewScroll, Prompt},
     document::{DiskState, abbreviate},
+    navigator::{NavTab, Navigator},
 };
 
 const HELP: &[(&str, &str)] = &[
@@ -33,6 +34,10 @@ const HELP: &[(&str, &str)] = &[
     ("Ctrl+C / Ctrl+X", "Copy / Cut to the macOS clipboard"),
     ("Cmd+V", "Paste"),
     ("Ctrl+F", "Find (Enter next, Shift+Enter previous)"),
+    (
+        "F5 · Ctrl+N",
+        "Navigator, or follow the link under the cursor",
+    ),
     ("Ctrl+L", "Reload from disk"),
     ("Ctrl+Q", "Quit"),
     ("Esc", "Dismiss prompt"),
@@ -41,6 +46,7 @@ const HELP: &[(&str, &str)] = &[
         "--view: j k b Space g G",
         "Scroll; G follows the end of the file",
     ),
+    ("--view: o", "Navigator (Outline)"),
     ("--view: q · Esc", "Quit the viewer"),
 ];
 
@@ -384,8 +390,10 @@ fn draw(frame: &mut Frame<'_>, app: &mut App, preview: &mut Preview) {
         draw_preview(frame, inner, app, preview, &source, &scrolls);
     }
     draw_footer(frame, footer, app, preview, &source);
-    if let Some(prompt) = app.prompt() {
-        draw_prompt(frame, prompt, preview.home.as_deref());
+    match app.prompt() {
+        Some(Prompt::Navigator(nav)) => draw_navigator(frame, app, nav),
+        Some(prompt) => draw_prompt(frame, prompt, preview.home.as_deref()),
+        None => {}
     }
 }
 
@@ -500,9 +508,9 @@ fn draw_footer(frame: &mut Frame<'_>, area: Rect, app: &App, preview: &Preview, 
         Line::from(format!(" {}%{follow}", preview.percent()))
     };
     let hints = if app.read_only() {
-        "q quit · G follow · ^G help "
+        "q quit · G follow · o outline · ^G help "
     } else {
-        "^S save · ^O save as · ^P layout · ^F find · ^G help · ^Q quit "
+        "^S save · ^O save as · ^P layout · ^N navigate · ^F find · ^G help · ^Q quit "
     };
     frame.render_widget(left, area);
     if area.width as usize > hints.chars().count() + 40 {
@@ -597,6 +605,7 @@ fn draw_prompt(frame: &mut Frame<'_>, prompt: &Prompt, home: Option<&Path>) {
                 None,
             )
         }
+        Prompt::Navigator(_) => return,
         Prompt::Help => {
             let lines = HELP
                 .iter()
@@ -636,6 +645,120 @@ fn draw_prompt(frame: &mut Frame<'_>, prompt: &Prompt, home: Option<&Path>) {
             y: inner.y + row,
         });
     }
+}
+
+/// A tall overlay: optional tabs, optional filter field, a scrolling list, an optional detail pane.
+#[allow(clippy::too_many_arguments)]
+fn draw_list(
+    frame: &mut Frame<'_>,
+    title: &str,
+    tabs: Option<Line<'_>>,
+    filter: Option<&LineField>,
+    items: Vec<Line<'_>>,
+    selected: usize,
+    detail: Vec<Line<'_>>,
+    hint: &str,
+) {
+    let screen = frame.area();
+    let area = centered(
+        screen,
+        screen.width.saturating_sub(4).min(90),
+        screen.height.saturating_sub(2).max(6),
+    );
+    let block = Block::bordered()
+        .border_type(BorderType::Rounded)
+        .title(format!(" {title} "))
+        .border_style(Color::Cyan);
+    let inner = block.inner(area);
+    frame.render_widget(Clear, area);
+    frame.render_widget(block, area);
+    let row = |y: u16| Rect {
+        y,
+        height: 1,
+        ..inner
+    };
+    let mut y = inner.y;
+    if let Some(tabs) = tabs {
+        frame.render_widget(tabs, row(y));
+        y += 1;
+    }
+    if let Some(field) = filter {
+        frame.render_widget(field_line("Filter ", field), row(y));
+        let before = field.text.chars().take(field.cursor).count() as u16;
+        frame.set_cursor_position(Position {
+            x: (inner.x + 7 + before).min(inner.right().saturating_sub(1)),
+            y,
+        });
+        y += 1;
+    }
+    let footer_y = inner.bottom().saturating_sub(1);
+    let mut list_bottom = footer_y;
+    if !detail.is_empty() {
+        let detail_height = (detail.len() as u16).min((footer_y.saturating_sub(y)) / 2);
+        let detail_y = footer_y.saturating_sub(detail_height);
+        frame.render_widget(
+            Paragraph::new(detail),
+            Rect {
+                y: detail_y,
+                height: detail_height,
+                ..inner
+            },
+        );
+        list_bottom = detail_y.saturating_sub(1);
+    }
+    let height = usize::from(list_bottom.saturating_sub(y));
+    if items.is_empty() {
+        frame.render_widget(Line::from("Nothing here").fg(Color::DarkGray), row(y));
+    }
+    let start = selected.saturating_sub(height.saturating_sub(1));
+    for (i, line) in items.into_iter().enumerate().skip(start).take(height) {
+        let line = if i == selected { line.reversed() } else { line };
+        frame.render_widget(line, row(y + (i - start) as u16));
+    }
+    frame.render_widget(Line::from(hint).fg(Color::DarkGray), row(footer_y));
+}
+
+fn tab_line(active: NavTab) -> Line<'static> {
+    let mut spans = Vec::new();
+    for tab in NavTab::ALL {
+        let span = Span::raw(format!(" {} ", tab.label()));
+        spans.push(if *tab == active {
+            span.reversed().bold()
+        } else {
+            span
+        });
+        spans.push(Span::raw(" "));
+    }
+    Line::from(spans)
+}
+
+fn draw_navigator(frame: &mut Frame<'_>, app: &App, nav: &Navigator) {
+    let outline = app.outline();
+    let visible = nav.visible(&outline);
+    let items = match nav.tab {
+        NavTab::Outline => visible
+            .iter()
+            .map(|&i| {
+                let h = &outline.headings[i];
+                Line::from(format!(
+                    "{}{}",
+                    "  ".repeat(usize::from(h.level.saturating_sub(1))),
+                    h.text
+                ))
+            })
+            .collect(),
+    };
+    let filter = (nav.tab == NavTab::Outline).then_some(&nav.filter);
+    draw_list(
+        frame,
+        "Navigate",
+        Some(tab_line(nav.tab)),
+        filter,
+        items,
+        nav.selected,
+        Vec::new(),
+        "Enter jump · Tab switch tab · Esc close",
+    );
 }
 
 #[cfg(test)]
@@ -902,6 +1025,23 @@ mod tests {
             "marker must be stripped"
         );
         assert!(!t.app.follow());
+        Ok(())
+    }
+
+    #[test]
+    fn draws_navigator_outline() -> R {
+        let (_g, root) = fixture()?;
+        fs::write(root.join("n.md"), "# One\n\n## Two\n")?;
+        let mut t = T::new(&root, Some("n.md"), false, None, 100, 20);
+        t.send(Event::Key(KeyEvent::new(
+            KeyCode::Char('n'),
+            KeyModifiers::CONTROL,
+        )));
+        let text = screen(t.draw());
+        assert!(
+            text.contains("Outline") && text.contains("One") && text.contains("  Two"),
+            "{text}"
+        );
         Ok(())
     }
 }
