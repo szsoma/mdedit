@@ -21,6 +21,7 @@ use ratatui::{
 
 use crate::{
     app::{App, ConfirmKind, Focus, Layout, LineField, PreviewScroll, Prompt},
+    diff::LineTag,
     document::{DiskState, abbreviate},
     navigator::{NavTab, Navigator},
 };
@@ -48,6 +49,7 @@ const HELP: &[(&str, &str)] = &[
     ),
     ("--view: o · t", "Navigator (Outline · Tasks)"),
     ("Navigator Tasks: Space/x", "Tick a box"),
+    ("--view: ] [ · c", "Next / previous change · Changes tab"),
     ("--view: q · Esc", "Quit the viewer"),
 ];
 
@@ -476,6 +478,16 @@ fn draw_header(frame: &mut Frame<'_>, area: Rect, app: &App) {
         ),
         _ => {}
     }
+    let hunks = app.changes();
+    if !hunks.is_empty() {
+        let added: usize = hunks.iter().map(|h| h.added).sum();
+        let removed: usize = hunks.iter().map(|h| h.removed).sum();
+        spans.push(
+            Span::raw(format!("  Δ +{added} −{removed}"))
+                .fg(Color::Magenta)
+                .bold(),
+        );
+    }
     if app.read_only() {
         spans.push(Span::raw("  read-only").fg(Color::DarkGray));
     }
@@ -746,7 +758,8 @@ fn tab_line(active: NavTab) -> Line<'static> {
 
 fn draw_navigator(frame: &mut Frame<'_>, app: &App, nav: &Navigator) {
     let outline = app.outline();
-    let visible = nav.visible(&outline);
+    let hunks = app.changes();
+    let visible = nav.visible(&outline, &hunks);
     let items = match nav.tab {
         NavTab::Outline => visible
             .iter()
@@ -771,10 +784,38 @@ fn draw_navigator(frame: &mut Frame<'_>, app: &App, nav: &Navigator) {
                 Line::from(vec![mark, Span::raw(task.text.clone())])
             })
             .collect(),
+        NavTab::Changes => visible
+            .iter()
+            .map(|&i| {
+                let h = &hunks[i];
+                let first = h.lines.first().map_or("", |(_, l)| l.as_str());
+                Line::from(vec![
+                    Span::raw(format!("Ln {} · ", h.row + 1)),
+                    Span::raw(format!("+{}", h.added)).fg(Color::Green),
+                    Span::raw(" "),
+                    Span::raw(format!("−{}", h.removed)).fg(Color::Red),
+                    Span::raw(format!("  {}", first.chars().take(60).collect::<String>()))
+                        .fg(Color::DarkGray),
+                ])
+            })
+            .collect(),
+    };
+    let detail: Vec<Line<'_>> = match (nav.tab, visible.get(nav.selected)) {
+        (NavTab::Changes, Some(&i)) => hunks[i]
+            .lines
+            .iter()
+            .take(12)
+            .map(|(tag, line)| match tag {
+                LineTag::Added => Line::from(format!("+ {line}")).fg(Color::Green),
+                LineTag::Removed => Line::from(format!("− {line}")).fg(Color::Red),
+            })
+            .collect(),
+        _ => Vec::new(),
     };
     let hint = match nav.tab {
         NavTab::Tasks => "Space/x toggle · Enter jump · Tab switch tab · Esc close",
         NavTab::Outline => "Enter jump · Tab switch tab · Esc close",
+        NavTab::Changes => "Enter jump · d mark all seen · Tab switch tab · Esc close",
     };
     let filter = (nav.tab == NavTab::Outline).then_some(&nav.filter);
     draw_list(
@@ -784,7 +825,7 @@ fn draw_navigator(frame: &mut Frame<'_>, app: &App, nav: &Navigator) {
         filter,
         items,
         nav.selected,
-        Vec::new(),
+        detail,
         hint,
     );
 }
@@ -1080,6 +1121,19 @@ mod tests {
         let mut v = T::new(&root, Some("p.md"), true, None, 80, 10);
         let text = screen(v.draw());
         assert!(text.contains("1/2 tasks"), "{text}");
+        Ok(())
+    }
+
+    #[test]
+    fn header_shows_unseen_changes() -> R {
+        let (_g, root) = fixture()?;
+        fs::write(root.join("d.md"), "one\n")?;
+        let mut v = T::new(&root, Some("d.md"), true, None, 80, 10);
+        v.app.tick(Instant::now());
+        fs::write(root.join("d.md"), "one\ntwo\n")?;
+        v.app.tick(Instant::now() + Duration::from_secs(1));
+        let text = screen(v.draw());
+        assert!(text.contains("Δ +1 −0"), "{text}");
         Ok(())
     }
 }

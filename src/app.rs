@@ -15,6 +15,7 @@ use ratatui_textarea::{CursorMove, TextArea, WrapMode};
 use crate::{
     clipboard::Clipboard,
     config::{Config, StartLayout},
+    diff::{self, Hunk},
     document::{self, DiskState, Document, SavePreparation, SaveTicket},
     navigator::{NavAction, NavTab, Navigator},
     outline::{self, Outline, TaskItem},
@@ -186,6 +187,10 @@ pub(crate) struct App {
     pub(crate) config: Config,
     stream: Option<StdinStream>,
     stream_text: String,
+    /// Content before the first reload since changes were last dismissed (V2-05).
+    pub(crate) baseline: Option<String>,
+    change_cache: std::cell::RefCell<Option<(String, Vec<Hunk>)>>,
+    change_index: Option<usize>,
 }
 
 fn ctrl_char(key: &KeyEvent, c: char) -> bool {
@@ -271,6 +276,9 @@ impl App {
             config: Config::default(),
             stream: None,
             stream_text: String::new(),
+            baseline: None,
+            change_cache: std::cell::RefCell::new(None),
+            change_index: None,
         }
     }
 
@@ -435,6 +443,9 @@ impl App {
         } else if !self.handle_shortcut(&key, columns) {
             match self.focus() {
                 Focus::Source => self.handle_source_key(key),
+                Focus::Preview if plain(&key) && matches!(key.code, KeyCode::Char(']' | '[')) => {
+                    self.step_change(key.code == KeyCode::Char(']'))
+                }
                 Focus::Preview => {
                     if let Some(intent) = Self::scroll_intent(&key, false) {
                         self.queue_scroll(intent);
@@ -507,6 +518,10 @@ impl App {
             self.open_navigator(NavTab::Outline);
         } else if plain(&key) && key.code == KeyCode::Char('t') {
             self.open_navigator(NavTab::Tasks);
+        } else if plain(&key) && key.code == KeyCode::Char('c') {
+            self.open_navigator(NavTab::Changes);
+        } else if plain(&key) && matches!(key.code, KeyCode::Char(']' | '[')) {
+            self.step_change(key.code == KeyCode::Char(']'));
         } else if let Some(intent) = Self::scroll_intent(&key, true) {
             self.queue_scroll(intent);
         }
@@ -698,11 +713,13 @@ impl App {
             Prompt::Help => {}
             Prompt::Navigator(mut nav) => {
                 let outline = self.outline();
-                match nav.handle(&key, &outline) {
+                let hunks = self.changes();
+                match nav.handle(&key, &outline, &hunks) {
                     NavAction::Stay => self.prompt = Some(Prompt::Navigator(nav)),
                     NavAction::Close => {}
                     NavAction::JumpHeading(i) => self.jump_to_heading(i, outline.headings[i].row),
                     NavAction::JumpRow(row) => self.jump_to_row(row),
+                    NavAction::DismissChanges => self.dismiss_changes(),
                     NavAction::Toggle(i) => {
                         self.toggle_task(&outline.tasks[i]);
                         if self.prompt.is_none() {
@@ -900,6 +917,7 @@ impl App {
     }
 
     fn reload_from_disk(&mut self, message: &str) {
+        let before = self.document.saved_source().to_owned();
         if let Err(e) = self.document.reload() {
             self.set_status(format!("Reload failed: {e}"), true);
             return;
@@ -910,8 +928,54 @@ impl App {
         let row = row.min(self.editor.lines().len().saturating_sub(1));
         self.editor
             .move_cursor(CursorMove::Jump(to_u16(row), to_u16(col)));
+        if self.baseline.is_none() && before != self.document.saved_source() {
+            self.baseline = Some(before);
+            self.change_cache.replace(None);
+        }
         self.disk_badge = None;
         self.set_status(message, false);
+    }
+
+    /// Hunks between the baseline and the current buffer; empty when nothing is unseen.
+    pub(crate) fn changes(&self) -> Vec<Hunk> {
+        let Some(baseline) = &self.baseline else {
+            return Vec::new();
+        };
+        let source = self.source();
+        let mut cache = self.change_cache.borrow_mut();
+        if let Some((cached, hunks)) = cache.as_ref()
+            && *cached == source
+        {
+            return hunks.clone();
+        }
+        let hunks = diff::hunks(baseline, &source);
+        *cache = Some((source, hunks.clone()));
+        hunks
+    }
+
+    pub(crate) fn dismiss_changes(&mut self) {
+        self.baseline = None;
+        self.change_cache.replace(None);
+        self.change_index = None;
+        self.set_status("Changes marked as seen", false);
+    }
+
+    fn step_change(&mut self, forward: bool) {
+        let hunks = self.changes();
+        if hunks.is_empty() {
+            self.set_status("No changes since last seen", false);
+            return;
+        }
+        let n = hunks.len();
+        let i = match (self.change_index.map(|i| i.min(n - 1)), forward) {
+            (None, true) => 0,
+            (None, false) => n - 1,
+            (Some(i), true) => (i + 1) % n,
+            (Some(i), false) => (i + n - 1) % n,
+        };
+        self.change_index = Some(i);
+        self.jump_to_row(hunks[i].row);
+        self.set_status(format!("Change {} of {n}", i + 1), false);
     }
 
     /// Poll the file on disk and expire status messages.
@@ -1460,6 +1524,48 @@ mod tests {
         v.send(k(KeyCode::Char('t'))).send(k(KeyCode::Char(' ')));
         assert!(v.status().contains("Read-only"), "{}", v.status());
         assert_eq!(fs::read_to_string(&path)?, "# Plan\n- [x] one\n- [ ] two\n");
+        Ok(())
+    }
+
+    #[test]
+    fn tracks_changes_since_last_seen() -> R {
+        let (_g, root) = fixture()?;
+        let path = root.join("c.md");
+        fs::write(&path, "a\nb\nc\n")?;
+        let mut t = T::new(&root, Some("c.md"), true);
+        let start = Instant::now();
+        t.app.tick(start);
+        assert!(t.app.changes().is_empty());
+        fs::write(&path, "a\nB\nc\n")?;
+        t.app.tick(start + Duration::from_secs(1));
+        fs::write(&path, "a\nB\nc\nd\n")?;
+        t.app.tick(start + Duration::from_secs(2));
+        let rows: Vec<_> = t
+            .app
+            .changes()
+            .iter()
+            .map(|h| (h.row, h.added, h.removed))
+            .collect();
+        assert_eq!(
+            rows,
+            [(1, 1, 1), (3, 1, 0)],
+            "both reloads count against the first baseline"
+        );
+
+        t.send(k(KeyCode::Char(']')));
+        assert_eq!(t.app.editor.cursor().0, 1);
+        assert_eq!(t.app.take_preview_scroll(), Some(PreviewScroll::ToRow(1)));
+        t.send(k(KeyCode::Char(']')));
+        assert_eq!(t.app.editor.cursor().0, 3);
+        t.send(k(KeyCode::Char(']')));
+        assert_eq!(t.app.editor.cursor().0, 1, "wraps around");
+        t.send(k(KeyCode::Char('[')));
+        assert_eq!(t.app.editor.cursor().0, 3);
+
+        t.send(k(KeyCode::Char('c'))).send(k(KeyCode::Char('d')));
+        assert!(t.app.prompt().is_none());
+        assert!(t.app.changes().is_empty());
+        assert!(t.status().contains("seen"), "{}", t.status());
         Ok(())
     }
 }

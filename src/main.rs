@@ -2,6 +2,7 @@ mod app;
 mod cli;
 mod clipboard;
 mod config;
+mod diff;
 mod document;
 mod navigator;
 mod outline;
