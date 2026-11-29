@@ -17,7 +17,7 @@ use crate::{
     config::{Config, StartLayout},
     document::{self, DiskState, Document, SavePreparation, SaveTicket},
     navigator::{NavAction, NavTab, Navigator},
-    outline::{self, Outline},
+    outline::{self, Outline, TaskItem},
     stdin::StdinStream,
 };
 
@@ -39,7 +39,6 @@ pub(crate) enum Focus {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[allow(dead_code)] // The jump variants are queued by the Navigator in the next commit.
 pub(crate) enum PreviewScroll {
     Up,
     Down,
@@ -469,7 +468,6 @@ impl App {
         })
     }
 
-    #[allow(dead_code)] // Used by the Navigator in the next commit.
     pub(crate) fn jump_to_row(&mut self, row: usize) {
         self.editor.cancel_selection();
         self.editor.move_cursor(CursorMove::Jump(to_u16(row), 0));
@@ -507,6 +505,8 @@ impl App {
             || (plain(&key) && key.code == KeyCode::Char('o'))
         {
             self.open_navigator(NavTab::Outline);
+        } else if plain(&key) && key.code == KeyCode::Char('t') {
+            self.open_navigator(NavTab::Tasks);
         } else if let Some(intent) = Self::scroll_intent(&key, true) {
             self.queue_scroll(intent);
         }
@@ -573,6 +573,27 @@ impl App {
 
     pub(crate) fn outline(&self) -> Outline {
         outline::parse(&self.source())
+    }
+
+    /// Flip one checkbox as an ordinary edit. A clean buffer with a file saves at once.
+    pub(crate) fn toggle_task(&mut self, task: &TaskItem) {
+        if self.read_only {
+            self.set_status("Read-only — open without --view to tick tasks", true);
+            return;
+        }
+        let was_clean = !self.is_dirty();
+        let (row, col) = (self.editor.cursor().0, self.editor.cursor().1);
+        self.editor.cancel_selection();
+        self.editor
+            .move_cursor(CursorMove::Jump(to_u16(task.row), to_u16(task.col)));
+        self.editor.delete_next_char();
+        self.editor
+            .insert_char(if task.checked { ' ' } else { 'x' });
+        self.editor
+            .move_cursor(CursorMove::Jump(to_u16(row), to_u16(col)));
+        if was_clean && self.document.path().is_some() {
+            self.save(SavePurpose::Save);
+        }
     }
 
     fn open_navigator(&mut self, tab: NavTab) {
@@ -681,6 +702,13 @@ impl App {
                     NavAction::Stay => self.prompt = Some(Prompt::Navigator(nav)),
                     NavAction::Close => {}
                     NavAction::JumpHeading(i) => self.jump_to_heading(i, outline.headings[i].row),
+                    NavAction::JumpRow(row) => self.jump_to_row(row),
+                    NavAction::Toggle(i) => {
+                        self.toggle_task(&outline.tasks[i]);
+                        if self.prompt.is_none() {
+                            self.prompt = Some(Prompt::Navigator(nav));
+                        }
+                    }
                 }
             }
             Prompt::Path {
@@ -1392,6 +1420,46 @@ mod tests {
         let mut v = T::new(&root, Some("o.md"), true);
         v.send(k(KeyCode::Char('o')));
         assert!(matches!(v.app.prompt(), Some(Prompt::Navigator(_))));
+        Ok(())
+    }
+
+    #[test]
+    fn toggles_tasks() -> R {
+        let (_g, root) = fixture()?;
+        let path = root.join("t.md");
+        fs::write(&path, "# Plan\n- [ ] one\n- [x] two\n")?;
+        let mut t = T::new(&root, Some("t.md"), false);
+        t.send(ctrl('n'))
+            .send(k(KeyCode::Tab))
+            .send(k(KeyCode::Char(' ')));
+        assert_eq!(
+            fs::read_to_string(&path)?,
+            "# Plan\n- [x] one\n- [x] two\n",
+            "a clean buffer saves at once"
+        );
+        assert!(
+            matches!(t.app.prompt(), Some(Prompt::Navigator(_))),
+            "stays open for more toggles"
+        );
+        t.send(k(KeyCode::Down)).send(k(KeyCode::Char('x')));
+        assert_eq!(fs::read_to_string(&path)?, "# Plan\n- [x] one\n- [ ] two\n");
+        t.send(k(KeyCode::Enter));
+        assert!(t.app.prompt().is_none());
+        assert_eq!(t.app.editor.cursor().0, 2);
+
+        // With unsaved edits, a toggle only edits the buffer and keeps the cursor.
+        t.send(k(KeyCode::End)).typed("!");
+        t.send(ctrl('n'))
+            .send(k(KeyCode::Tab))
+            .send(k(KeyCode::Char(' ')));
+        assert_eq!(fs::read_to_string(&path)?, "# Plan\n- [x] one\n- [ ] two\n");
+        assert_eq!(t.app.source(), "# Plan\n- [ ] one\n- [ ] two!\n");
+        assert_eq!(t.app.editor.cursor(), (2, 10));
+
+        let mut v = T::new(&root, Some("t.md"), true);
+        v.send(k(KeyCode::Char('t'))).send(k(KeyCode::Char(' ')));
+        assert!(v.status().contains("Read-only"), "{}", v.status());
+        assert_eq!(fs::read_to_string(&path)?, "# Plan\n- [x] one\n- [ ] two\n");
         Ok(())
     }
 }

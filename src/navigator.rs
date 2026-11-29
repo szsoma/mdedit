@@ -7,14 +7,16 @@ use crate::{app::LineField, outline::Outline, picker};
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum NavTab {
     Outline,
+    Tasks,
 }
 
 impl NavTab {
-    pub(crate) const ALL: &'static [NavTab] = &[NavTab::Outline];
+    pub(crate) const ALL: &'static [NavTab] = &[NavTab::Outline, NavTab::Tasks];
 
     pub(crate) fn label(self) -> &'static str {
         match self {
             NavTab::Outline => "Outline",
+            NavTab::Tasks => "Tasks",
         }
     }
 }
@@ -25,6 +27,10 @@ pub(crate) enum NavAction {
     Close,
     /// Index into `Outline.headings`.
     JumpHeading(usize),
+    /// Index into `Outline.tasks`.
+    Toggle(usize),
+    /// Editor row to jump to.
+    JumpRow(usize),
 }
 
 #[derive(Debug)]
@@ -50,6 +56,7 @@ impl Navigator {
                 &self.filter.text,
                 outline.headings.iter().map(|h| h.text.as_str()),
             ),
+            NavTab::Tasks => (0..outline.tasks.len()).collect(),
         }
     }
 
@@ -75,8 +82,14 @@ impl Navigator {
             KeyCode::Enter => {
                 return match (self.tab, visible.get(self.selected)) {
                     (NavTab::Outline, Some(&i)) => NavAction::JumpHeading(i),
+                    (NavTab::Tasks, Some(&i)) => NavAction::JumpRow(outline.tasks[i].row),
                     _ => NavAction::Stay,
                 };
+            }
+            KeyCode::Char(' ' | 'x') if self.tab == NavTab::Tasks => {
+                if let Some(&i) = visible.get(self.selected) {
+                    return NavAction::Toggle(i);
+                }
             }
             _ if self.tab == NavTab::Outline => {
                 if self.filter.handle(key) {

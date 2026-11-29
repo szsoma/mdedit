@@ -46,7 +46,8 @@ const HELP: &[(&str, &str)] = &[
         "--view: j k b Space g G",
         "Scroll; G follows the end of the file",
     ),
-    ("--view: o", "Navigator (Outline)"),
+    ("--view: o · t", "Navigator (Outline · Tasks)"),
+    ("Navigator Tasks: Space/x", "Tick a box"),
     ("--view: q · Esc", "Quit the viewer"),
 ];
 
@@ -91,6 +92,8 @@ struct Preview {
     source: Option<String>,
     width: u16,
     text: Text<'static>,
+    /// Checked and total task items.
+    tasks: (usize, usize),
     /// Rendered line index of each heading, in document order.
     headings: Vec<usize>,
     offset: usize,
@@ -104,6 +107,7 @@ impl Preview {
             source: None,
             width: 0,
             text: Text::default(),
+            tasks: (0, 0),
             headings: Vec::new(),
             offset: 0,
             max_offset: 0,
@@ -122,6 +126,8 @@ impl Preview {
         let (text, headings) = mark_headings(text);
         self.text = text;
         self.headings = headings;
+        let tasks = crate::outline::parse(source).tasks;
+        self.tasks = (tasks.iter().filter(|t| t.checked).count(), tasks.len());
         self.source = Some(source.to_owned());
         self.width = width;
     }
@@ -505,7 +511,13 @@ fn draw_footer(frame: &mut Frame<'_>, area: Rect, app: &App, preview: &Preview, 
         ))
     } else {
         let follow = if app.follow() { " · following" } else { "" };
-        Line::from(format!(" {}%{follow}", preview.percent()))
+        let (done, total) = preview.tasks;
+        let tasks = if total > 0 {
+            format!(" · {done}/{total} tasks")
+        } else {
+            String::new()
+        };
+        Line::from(format!(" {}%{follow}{tasks}", preview.percent()))
     };
     let hints = if app.read_only() {
         "q quit · G follow · o outline · ^G help "
@@ -747,6 +759,22 @@ fn draw_navigator(frame: &mut Frame<'_>, app: &App, nav: &Navigator) {
                 ))
             })
             .collect(),
+        NavTab::Tasks => visible
+            .iter()
+            .map(|&i| {
+                let task = &outline.tasks[i];
+                let mark = if task.checked {
+                    Span::raw("[x] ").fg(Color::Green)
+                } else {
+                    Span::raw("[ ] ")
+                };
+                Line::from(vec![mark, Span::raw(task.text.clone())])
+            })
+            .collect(),
+    };
+    let hint = match nav.tab {
+        NavTab::Tasks => "Space/x toggle · Enter jump · Tab switch tab · Esc close",
+        NavTab::Outline => "Enter jump · Tab switch tab · Esc close",
     };
     let filter = (nav.tab == NavTab::Outline).then_some(&nav.filter);
     draw_list(
@@ -757,7 +785,7 @@ fn draw_navigator(frame: &mut Frame<'_>, app: &App, nav: &Navigator) {
         items,
         nav.selected,
         Vec::new(),
-        "Enter jump · Tab switch tab · Esc close",
+        hint,
     );
 }
 
@@ -1042,6 +1070,16 @@ mod tests {
             text.contains("Outline") && text.contains("One") && text.contains("  Two"),
             "{text}"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn footer_shows_task_progress() -> R {
+        let (_g, root) = fixture()?;
+        fs::write(root.join("p.md"), "- [x] a\n- [ ] b\n")?;
+        let mut v = T::new(&root, Some("p.md"), true, None, 80, 10);
+        let text = screen(v.draw());
+        assert!(text.contains("1/2 tasks"), "{text}");
         Ok(())
     }
 }
