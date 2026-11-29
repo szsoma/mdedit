@@ -4,8 +4,10 @@ pub(crate) const USAGE: &str = "\
 Usage:
   mdedit             Open a blank draft (first save goes to the current folder)
   mdedit PATH...     Edit each PATH, creating it on first save if it does not exist
+  mdedit DIR         Open the file picker on DIR (first save of the draft goes there)
   mdedit --view PATH...
                      Open each PATH read-only with live reload
+  mdedit --view DIR  Browse DIR read-only, starting in the file picker
   mdedit --view -    Read Markdown from stdin as it arrives (cmd | mdedit --view -)
   mdedit -h, --help  Print this help
   mdedit -V, --version

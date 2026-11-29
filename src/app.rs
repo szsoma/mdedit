@@ -19,7 +19,9 @@ use crate::{
     document::{self, DiskState, Document, SavePreparation, SaveTicket},
     navigator::{NavAction, NavTab, Navigator},
     outline::{self, Outline, TaskItem},
+    picker::{FileAction, FilePicker},
     stdin::StdinStream,
+    workspace,
 };
 
 pub(crate) const SPLIT_MIN_COLUMNS: u16 = 100;
@@ -159,6 +161,7 @@ pub(crate) enum Prompt {
     },
     Help,
     Navigator(Navigator),
+    Files(FilePicker),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -207,7 +210,6 @@ pub(crate) struct App {
     change_cache: std::cell::RefCell<Option<(String, Vec<Hunk>)>>,
     change_index: Option<usize>,
     /// Workspace root: where the file picker looks and relative links resolve from.
-    #[allow(dead_code)] // Used by the file picker in the next commit.
     pub(crate) root: PathBuf,
     /// Inactive buffers, most recently used first.
     parked: Vec<Parked>,
@@ -305,7 +307,6 @@ impl App {
         }
     }
 
-    #[allow(dead_code)] // Used by the file picker in the next commit.
     pub(crate) fn set_root(&mut self, root: PathBuf) {
         self.root = root;
     }
@@ -344,7 +345,6 @@ impl App {
     }
 
     /// Show `path`, an existing file, opening it as a new buffer if needed.
-    #[cfg_attr(not(test), allow(dead_code))] // Used by the file picker in the next commit.
     pub(crate) fn open_path(&mut self, path: &Path) -> std::io::Result<()> {
         let canonical = path.canonicalize()?;
         if self.document.path() == Some(canonical.as_path()) {
@@ -554,6 +554,7 @@ impl App {
                 field.insert(&text.replace('\n', " "))
             }
             Some(Prompt::Navigator(nav)) => nav.filter.insert(&text.replace('\n', " ")),
+            Some(Prompt::Files(p)) => p.filter.insert(&text.replace('\n', " ")),
             Some(_) => {}
             None if editable => {
                 self.editor.insert_str(text);
@@ -643,6 +644,11 @@ impl App {
             || (plain(&key) && key.code == KeyCode::Char('o'))
         {
             self.open_navigator(NavTab::Outline);
+        } else if key.code == KeyCode::F(4)
+            || ctrl_char(&key, 'b')
+            || (plain(&key) && key.code == KeyCode::Char('f'))
+        {
+            self.open_files();
         } else if plain(&key) && key.code == KeyCode::Char('t') {
             self.open_navigator(NavTab::Tasks);
         } else if plain(&key) && key.code == KeyCode::Char('c') {
@@ -674,6 +680,8 @@ impl App {
             self.begin_quit();
         } else if key.code == KeyCode::F(5) || ctrl_char(key, 'n') {
             self.navigate();
+        } else if key.code == KeyCode::F(4) || ctrl_char(key, 'b') {
+            self.open_files();
         } else if ctrl_char(key, 'g') || key.code == KeyCode::F(1) {
             self.prompt = Some(Prompt::Help);
         } else if ctrl_char(key, 'f') {
@@ -729,6 +737,39 @@ impl App {
         }
     }
 
+    pub(crate) fn open_buffers(&self) -> Vec<(PathBuf, bool)> {
+        let active = self
+            .document
+            .path()
+            .map(|p| (p.to_path_buf(), self.is_dirty()));
+        let parked = self.parked.iter().filter_map(|p| {
+            p.document
+                .path()
+                .map(|path| (path.to_path_buf(), !self.read_only && p.is_dirty()))
+        });
+        active.into_iter().chain(parked).collect()
+    }
+
+    pub(crate) fn open_files(&mut self) {
+        let entries = workspace::scan(&self.root, &self.config.files.ignore);
+        let previous = self
+            .parked
+            .first()
+            .and_then(|p| p.document.path())
+            .map(Path::to_path_buf);
+        self.prompt = Some(Prompt::Files(FilePicker::new(
+            entries,
+            self.open_buffers(),
+            previous,
+        )));
+    }
+
+    fn open_and_report(&mut self, path: &Path) {
+        if let Err(e) = self.open_path(path) {
+            self.set_status(format!("Can't open: {e}"), true);
+        }
+    }
+
     fn open_navigator(&mut self, tab: NavTab) {
         self.prompt = Some(Prompt::Navigator(Navigator::new(tab)));
     }
@@ -750,6 +791,24 @@ impl App {
     fn follow_link(&mut self, dest: &str, outline: &Outline) {
         if let Some(anchor) = dest.strip_prefix('#') {
             self.jump_to_anchor(anchor, outline);
+            return;
+        }
+        let (file, anchor) = dest.split_once('#').unwrap_or((dest, ""));
+        let file = file.replace("%20", " ");
+        if !file.contains("://")
+            && !file.starts_with("mailto:")
+            && workspace::is_markdown(Path::new(&file))
+        {
+            let target = self.document.save_base().join(&file);
+            if !target.is_file() {
+                self.set_status(format!("Not found: {}", target.display()), true);
+                return;
+            }
+            self.open_and_report(&target);
+            if !anchor.is_empty() {
+                let outline = self.outline();
+                self.jump_to_anchor(anchor, &outline);
+            }
             return;
         }
         match self.clipboard.copy(dest) {
@@ -829,6 +888,11 @@ impl App {
         };
         match prompt {
             Prompt::Help => {}
+            Prompt::Files(mut picker) => match picker.handle(&key) {
+                FileAction::Stay => self.prompt = Some(Prompt::Files(picker)),
+                FileAction::Close => {}
+                FileAction::Open(path) => self.open_and_report(&path),
+            },
             Prompt::Navigator(mut nav) => {
                 let outline = self.outline();
                 let hunks = self.changes();
@@ -1747,6 +1811,35 @@ mod tests {
         t.app.tick(now);
         assert_eq!(t.app.source(), "A\n");
         assert_eq!(t.app.changes().len(), 1, "the agent's edit shows as unseen");
+        Ok(())
+    }
+
+    #[test]
+    fn file_picker_opens_and_flips_buffers() -> R {
+        let (_g, root) = fixture()?;
+        fs::create_dir(root.join("docs"))?;
+        fs::write(root.join("a.md"), "# A\nsee [plan](docs/plan.md#steps)\n")?;
+        fs::write(root.join("docs/plan.md"), "# Plan\n\n## Steps\n- [ ] go\n")?;
+        let mut t = T::new(&root, Some("a.md"), false);
+        t.send(ctrl('b'));
+        assert!(matches!(t.app.prompt(), Some(Prompt::Files(_))));
+        t.typed("plan").send(k(KeyCode::Enter));
+        assert!(t.app.prompt().is_none());
+        assert!(t.app.source().starts_with("# Plan"));
+        t.send(ctrl('b')).send(k(KeyCode::Enter));
+        assert!(
+            t.app.source().starts_with("# A"),
+            "Ctrl+B Enter flips to the previous buffer"
+        );
+
+        t.app.editor.move_cursor(CursorMove::Jump(1, 6));
+        t.send(ctrl('n'));
+        assert!(
+            t.app.source().starts_with("# Plan"),
+            "a relative link opens its file"
+        );
+        assert_eq!(t.app.editor.cursor(), (2, 0), "and jumps to its #anchor");
+        assert_eq!(t.app.buffer_counts(), (2, 0));
         Ok(())
     }
 }

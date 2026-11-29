@@ -9,6 +9,7 @@ mod outline;
 mod picker;
 mod stdin;
 mod ui;
+mod workspace;
 
 use std::{
     env,
@@ -34,6 +35,7 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+    let home = document::home_dir();
     let launch_dir = match env::current_dir() {
         Ok(dir) => dir,
         Err(error) => {
@@ -47,15 +49,24 @@ fn main() -> ExitCode {
         cli::Launch::ViewStdin => (Vec::new(), true, true),
         cli::Launch::Help | cli::Launch::Version => unreachable!(),
     };
+    // A single directory argument becomes the workspace root (V2-06).
+    let dir_root = match paths.as_slice() {
+        [only] => {
+            let full = launch_dir.join(only);
+            full.is_dir().then(|| full.canonicalize().unwrap_or(full))
+        }
+        _ => None,
+    };
+    let base = dir_root.clone().unwrap_or_else(|| launch_dir.clone());
     // Open every document first so file errors win over the terminal check.
-    let targets: Vec<Option<std::path::PathBuf>> = if paths.is_empty() {
+    let targets: Vec<Option<std::path::PathBuf>> = if dir_root.is_some() || paths.is_empty() {
         vec![None]
     } else {
         paths.into_iter().map(Some).collect()
     };
     let mut documents = Vec::new();
     for target in targets {
-        match Document::open(launch_dir.clone(), target, !read_only) {
+        match Document::open(base.clone(), target, !read_only) {
             Ok(doc) => documents.push(doc),
             Err(error) => {
                 eprintln!("mdedit: {error}");
@@ -78,13 +89,20 @@ fn main() -> ExitCode {
         unreachable!("at least one target is opened");
     };
     let mut app = app::App::new(first, read_only, Box::new(clipboard::Pbcopy));
-    let home = document::home_dir();
     let xdg = env::var_os("XDG_CONFIG_HOME").map(std::path::PathBuf::from);
     let (config, warning) =
         config::load(config::config_path(xdg.as_deref(), home.as_deref()).as_deref());
     app.apply_config(config, warning);
     for doc in documents {
         app.add_buffer(doc);
+    }
+    app.set_root(
+        dir_root
+            .clone()
+            .unwrap_or_else(|| launch_dir.canonicalize().unwrap_or(launch_dir)),
+    );
+    if dir_root.is_some() {
+        app.open_files();
     }
     if from_stdin {
         app.attach_stdin(stdin::StdinStream::spawn());

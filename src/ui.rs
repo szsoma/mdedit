@@ -24,6 +24,7 @@ use crate::{
     diff::LineTag,
     document::{DiskState, abbreviate},
     navigator::{NavTab, Navigator},
+    picker::FilePicker,
 };
 
 const HELP: &[(&str, &str)] = &[
@@ -39,6 +40,7 @@ const HELP: &[(&str, &str)] = &[
         "F5 · Ctrl+N",
         "Navigator, or follow the link under the cursor",
     ),
+    ("F4 · Ctrl+B", "Open a file from the workspace"),
     ("Ctrl+L", "Reload from disk"),
     ("Ctrl+Q", "Quit"),
     ("Esc", "Dismiss prompt"),
@@ -48,6 +50,7 @@ const HELP: &[(&str, &str)] = &[
         "Scroll; G follows the end of the file",
     ),
     ("--view: o · t", "Navigator (Outline · Tasks)"),
+    ("--view: f", "File picker"),
     ("Navigator Tasks: Space/x", "Tick a box"),
     ("--view: ] [ · c", "Next / previous change · Changes tab"),
     ("--view: q · Esc", "Quit the viewer"),
@@ -405,6 +408,7 @@ fn draw(frame: &mut Frame<'_>, app: &mut App, preview: &mut Preview) {
     draw_footer(frame, footer, app, preview, &source);
     match app.prompt() {
         Some(Prompt::Navigator(nav)) => draw_navigator(frame, app, nav),
+        Some(Prompt::Files(p)) => draw_files(frame, p),
         Some(prompt) => draw_prompt(frame, prompt, preview.home.as_deref()),
         None => {}
     }
@@ -552,9 +556,9 @@ fn draw_footer(frame: &mut Frame<'_>, area: Rect, app: &App, preview: &Preview, 
         Line::from(format!(" {}%{follow}{tasks}", preview.percent()))
     };
     let hints = if app.read_only() {
-        "q quit · G follow · o outline · ^G help "
+        "q quit · G follow · f files · o outline · ^G help "
     } else {
-        "^S save · ^O save as · ^P layout · ^N navigate · ^F find · ^G help · ^Q quit "
+        "^S save · ^O save as · ^P layout · ^B files · ^N navigate · ^F find · ^G help · ^Q quit "
     };
     frame.render_widget(left, area);
     if area.width as usize > hints.chars().count() + 40 {
@@ -649,7 +653,7 @@ fn draw_prompt(frame: &mut Frame<'_>, prompt: &Prompt, home: Option<&Path>) {
                 None,
             )
         }
-        Prompt::Navigator(_) => return,
+        Prompt::Navigator(_) | Prompt::Files(_) => return,
         Prompt::Help => {
             let lines = HELP
                 .iter()
@@ -760,6 +764,48 @@ fn draw_list(
         frame.render_widget(line, row(y + (i - start) as u16));
     }
     frame.render_widget(Line::from(hint).fg(Color::DarkGray), row(footer_y));
+}
+
+fn draw_files(frame: &mut Frame<'_>, picker: &FilePicker) {
+    let now = std::time::SystemTime::now();
+    let items = picker
+        .visible()
+        .iter()
+        .map(|&i| {
+            let e = &picker.entries[i];
+            let mark = match picker.open.iter().find(|(p, _)| *p == e.path) {
+                Some((_, true)) => Span::raw("● ").fg(Color::Yellow),
+                Some((_, false)) => Span::raw("◦ "),
+                None => Span::raw("  "),
+            };
+            let age = e
+                .modified
+                .and_then(|m| now.duration_since(m).ok())
+                .map(|d| crate::workspace::format_age(d.as_secs()))
+                .unwrap_or_default();
+            Line::from(vec![
+                mark,
+                Span::raw(e.rel.clone()),
+                Span::raw(format!("  {age}")).fg(Color::DarkGray),
+            ])
+        })
+        .collect();
+    let capped = if picker.entries.len() >= crate::workspace::MAX_FILES {
+        "+"
+    } else {
+        ""
+    };
+    let title = format!("Files · {}{capped}", picker.entries.len());
+    draw_list(
+        frame,
+        &title,
+        None,
+        Some(&picker.filter),
+        items,
+        picker.selected,
+        Vec::new(),
+        "Enter open · Esc close",
+    );
 }
 
 fn tab_line(active: NavTab) -> Line<'static> {
