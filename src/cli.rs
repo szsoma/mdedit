@@ -15,8 +15,8 @@ Usage:
   mdedit -V, --version
 
 Keys: Ctrl+S save, F2/Ctrl+O save as, F3/Ctrl+P layout, F6/Ctrl+T focus,
-      Ctrl+N navigate, Ctrl+B files, ] [ changes, Ctrl+F find,
-      Ctrl+L reload, Ctrl+Q quit, Ctrl+G help.
+      Ctrl+N navigate, Ctrl+B files, Ctrl+F find, Ctrl+W/U/K edit text,
+      Ctrl+↑/↓ move lines, Ctrl+L reload, Ctrl+Q quit, Ctrl+G help.
 
 Config: ~/.config/mdedit/config.toml (or $XDG_CONFIG_HOME/mdedit/config.toml).
 

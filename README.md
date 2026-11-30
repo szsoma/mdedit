@@ -23,7 +23,7 @@ mdedit opens Markdown files in your terminal, shows the rendered result next to 
   - With no unsaved edits, it reloads by itself.
   - With unsaved edits, it shows `[changed on disk]` and leaves your text alone.
   - In `--view`, `G` turns on follow mode, which keeps the view pinned to the end as the file grows.
-- **Mac-friendly keys.** Every F-key action also has a `Ctrl` alias, so it works without holding `Fn`. Copy and cut go to the macOS clipboard, and multiline paste with `Cmd+V` works.
+- **Mac-friendly keys.** Copy and cut go to the macOS clipboard, and multiline paste with `Cmd+V` works. Editing keys use plain `Ctrl` chords that need no terminal configuration; `Opt`/`Cmd` variants are optional accents where a terminal sends them.
 - **Markdown-aware Enter.** Pressing Enter continues lists, numbered items, task boxes and quotes. On an empty item, Enter removes the marker instead.
 - **Find.** Literal, case-insensitive search with next and previous.
 - **Several files and a file picker.** Open several files at once, or a whole folder with `mdedit DIR`. `Ctrl+B` opens a fuzzy picker of the `.md`, `.markdown` and `.mdx` files in the workspace. Open buffers come first, then the most recently modified files. `Ctrl+B` `Enter` flips between two files. Switching keeps unsaved edits, undo history and scroll position. On quit, mdedit asks about each file with unsaved edits.
@@ -75,6 +75,10 @@ Paths can be absolute or relative to the current folder. The Save As prompt also
 | Undo / Redo | `Ctrl+Z` / `Ctrl+Y` |
 | Copy / Cut | `Ctrl+C` / `Ctrl+X` |
 | Paste | `Cmd+V` |
+| Delete previous / next word | `Ctrl+W` / `Ctrl+Delete` |
+| Delete to line start / end | `Ctrl+U` / `Ctrl+K` |
+| Move line up / down | `Ctrl+↑` / `Ctrl+↓` |
+| Word / line jumps | `Ctrl+←` `Ctrl+→` · `Ctrl+A` / `Ctrl+E` |
 | Find (`Enter` next, `Shift+Enter` previous) | `Ctrl+F` |
 | Reload from disk | `Ctrl+L` |
 | Navigator (Outline), or follow the link under the cursor | `F5` · `Ctrl+N` |

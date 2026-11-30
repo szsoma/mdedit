@@ -35,6 +35,10 @@ const HELP: &[(&str, &str)] = &[
     ("Ctrl+Z / Ctrl+Y", "Undo / Redo"),
     ("Ctrl+C / Ctrl+X", "Copy / Cut to the macOS clipboard"),
     ("Cmd+V", "Paste"),
+    ("Ctrl+W / Ctrl+Delete", "Delete previous / next word"),
+    ("Ctrl+U / Ctrl+K", "Delete to line start / end"),
+    ("Ctrl+↑ / Ctrl+↓", "Move the line up / down"),
+    ("Ctrl+A / Ctrl+E · Ctrl+← →", "Line start/end · word jumps"),
     ("Ctrl+F", "Find (Enter next, Shift+Enter previous)"),
     (
         "F5 · Ctrl+N",
