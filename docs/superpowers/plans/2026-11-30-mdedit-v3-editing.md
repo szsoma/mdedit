@@ -119,12 +119,14 @@ Expected: 63 tests pass (the uncommitted `fast_edit_keys` test is among them).
             KeyCode::Down if sup => self.editor.move_cursor(CursorMove::Bottom),
             KeyCode::Up if alt || ctrl => self.move_line(true),
             KeyCode::Down if alt || ctrl => self.move_line(false),
-            _ => self.editor.input(key),
+            _ => {
+                self.editor.input(key);
+            }
         }
     }
 ```
 
-`Ctrl+A`, `Ctrl+E`, `Ctrl+←` and `Ctrl+→` already reach `self.editor.input(key)` in the default arm and map to the textarea's line-start, line-end and word-jump bindings; no extra code is needed. `delete_to_line_start` and `move_line` keep exactly their current bodies.
+`TextArea::input` returns `bool`, so the default arm uses a block to keep the match's type `()`. `Ctrl+A`, `Ctrl+E`, `Ctrl+←` and `Ctrl+→` already reach `self.editor.input(key)` in the default arm and map to the textarea's line-start, line-end and word-jump bindings; no extra code is needed. `delete_to_line_start` and `move_line` keep exactly their current bodies.
 
 - [ ] **Step 3: Replace the `fast_edit_keys` test in `src/app.rs` (lines 1445-1459)**
 
@@ -146,9 +148,9 @@ Expected: 63 tests pass (the uncommitted `fast_edit_keys` test is among them).
             .send(ctrl('u'));
         assert_eq!(t.app.source(), "\nsecond\n");
 
-        let mut k = T::new(&root, None, false);
-        k.paste("abcdef").send(k(KeyCode::Home)).send(ctrl('k'));
-        assert_eq!(k.app.source(), "");
+        let mut kill = T::new(&root, None, false);
+        kill.paste("abcdef").send(k(KeyCode::Home)).send(ctrl('k'));
+        assert_eq!(kill.app.source(), "");
 
         let mut d = T::new(&root, None, false);
         d.paste("one two")
@@ -158,6 +160,8 @@ Expected: 63 tests pass (the uncommitted `fast_edit_keys` test is among them).
         Ok(())
     }
 ```
+
+The `kill` fixture is deliberately not named `k`, because `k()` is the test module's key-helper function; shadowing it would break `send(k(KeyCode::Home))`.
 
 - [ ] **Step 4: Run the test**
 
@@ -182,7 +186,11 @@ Expected: PASS.
 | Word / line jumps | `Ctrl+←` `Ctrl+→` · `Ctrl+A` / `Ctrl+E` |
 ```
 
-Also change the README "Mac-friendly keys" sentence: remove the claim that every F-key has a Ctrl alias if it is repeated there; keep "Copy and cut go to the macOS clipboard, and multiline paste with `Cmd+V` works." Add one line: "Editing keys use plain `Ctrl` chords that need no terminal configuration; `Opt`/`Cmd` variants are optional accents where a terminal sends them."
+Replace the whole README "Mac-friendly keys" bullet with exactly this one bullet (the old "Every F-key action also has a `Ctrl` alias" claim is intentionally dropped; the new sentence is appended to the same bullet, not a new bullet):
+
+```markdown
+- **Mac-friendly keys.** Copy and cut go to the macOS clipboard, and multiline paste with `Cmd+V` works. Editing keys use plain `Ctrl` chords that need no terminal configuration; `Opt`/`Cmd` variants are optional accents where a terminal sends them.
+```
 
 Replace the `Keys:` block in `src/cli.rs` (lines 17-19) with:
 
