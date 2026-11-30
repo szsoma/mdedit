@@ -519,10 +519,12 @@ pub(crate) fn word_at(lines: &[String], cursor: Position) -> Option<Selection> {
 }
 ```
 
+`word_at` is used by Task 3 and by the tests, but not yet by the binary, so mark it `#[allow(dead_code)]` (with a short comment that Task 3 will use it) to keep `clippy -D warnings` green. Do **not** add `#[cfg(test)]` — Task 3 needs it compiled.
+
 - [ ] **Step 4: Run the foundation tests**
 
 Run: `rtk cargo test editing::`
-Expected: PASS (5 tests).
+Expected: PASS (4 tests).
 
 - [ ] **Step 5: Wire the prompt state into `src/app.rs`.** Add `use crate::editing;` near the other `use crate::{...}` imports. Add this enum just above `Prompt`:
 
@@ -565,13 +567,9 @@ struct EditGroup {
 
 Initialize both fields as `None` in `App::new`. The `pending_prefix` field and `Ctrl+D` routing arrive in Task 3.
 
-- [ ] **Step 6: Add `apply_edit`, undo grouping and find/replace commands to `src/app.rs`** (place near `find`, around line 1180). Replace the existing `fn find(&mut self, query: &str, back: bool)` with:
+- [ ] **Step 6: Add `apply_edit`, undo grouping and find/replace commands to `src/app.rs`** (place near `find`, around line 1180). **Delete** the existing `fn find` wrapper — Step 9 rewires the prompt to `find_with`, so it has no remaining callers — and add:
 
 ```rust
-    fn find(&mut self, query: &str, back: bool) {
-        self.find_with(query, false, back);
-    }
-
     fn set_highlight(&mut self, query: &str, case_sensitive: bool) {
         if query.is_empty() {
             let _ = self.editor.set_search_pattern("");
@@ -729,7 +727,14 @@ Initialize both fields as `None` in `App::new`. The `pending_prefix` field and `
         };
         self.apply_edit(edit);
         let new_source = self.source();
-        let p = editing::from_offset(&new_source, off.min(new_source.len()));
+        // `off` was measured in the old source; clamp it to a UTF-8 char boundary in
+        // the new one before converting back to a char position. Without this, a
+        // shrinking replacement on multibyte text can slice mid-character and panic.
+        let mut cursor_off = off.min(new_source.len());
+        while cursor_off > 0 && !new_source.is_char_boundary(cursor_off) {
+            cursor_off -= 1;
+        }
+        let p = editing::from_offset(&new_source, cursor_off);
         self.editor
             .move_cursor(CursorMove::Jump(to_u16(p.row), to_u16(p.col)));
         self.set_highlight(query, case_sensitive);
@@ -880,7 +885,6 @@ In `handle_viewer_key` add, before the scroll fallback:
                         (FindField::Query, _) => FindField::Case,
                         (FindField::Case, _) => FindField::Replacement,
                         (FindField::Replacement, _) => FindField::Query,
-                        _ => focus,
                     };
                 } else if key.code == KeyCode::Char(' ') && focus == FindField::Case {
                     case_sensitive = !case_sensitive;
@@ -888,6 +892,10 @@ In `handle_viewer_key` add, before the scroll fallback:
                 } else if key.code == KeyCode::Enter || ctrl_letter(&key, 'f') {
                     let back = key.modifiers.contains(KeyModifiers::SHIFT);
                     self.find_with(&query.text, case_sensitive, back);
+                } else if ctrl_char(&key, 'z') {
+                    self.undo_edit();
+                } else if ctrl_char(&key, 'y') {
+                    self.redo_edit();
                 } else if ctrl_letter(&key, 'r') {
                     if self.read_only {
                         self.set_status("Read-only — open without --view to edit", true);
@@ -919,6 +927,8 @@ In `handle_viewer_key` add, before the scroll fallback:
 ```
 
 Also update the remaining `Prompt::Find` mentions elsewhere in `src/app.rs` (search `Prompt::Find`) — after Steps 5-9 the only ones left are the enum and the two arms above.
+
+The `Ctrl+Z`/`Ctrl+Y` branches are required because `handle_key` routes every key to the open prompt first, so `handle_shortcut` never sees undo/redo while Find is open. The six Tab/BackTab arms are exhaustive (`handle_prompt_key` only reaches them for `Tab`/`BackTab`), so no `_ => focus` fallback arm is needed — clippy rejects it as unreachable.
 
 - [ ] **Step 10: Draw the two-field prompt in `src/ui.rs`.** In the `use crate::{...}` block (lines 22-28), add `FindField` to the inner `app::{...}` list and add `editing,` as a top-level item. Change line 429 to:
 
@@ -978,7 +988,7 @@ Replace the `Prompt::Find { field }` arm (lines 632-640) with:
 
 The `PromptView` tuple's third element is `Option<(&'a str, &'a LineField, u16)>`; `0` and `1` are `u16` row offsets inferred from that type. If the compiler needs help, annotate: `let cursor: Option<(&str, &LineField, u16)> = match focus { ... };`.
 
-Add to `HELP`:
+Replace the existing `Ctrl+F` `HELP` row with the first line below, and add the second line (one `Ctrl+F` row only — do not create a duplicate):
 
 ```rust
     ("Ctrl+F", "Find & Replace (Tab switches field)"),
@@ -1077,6 +1087,27 @@ Keys: Ctrl+S save, F2/Ctrl+O save as, F3/Ctrl+P layout, F6/Ctrl+T focus,
         assert_eq!(t.app.source(), "alpha\nbeta", "one undo step");
         t.send(ctrl('y'));
         assert_eq!(t.app.source(), "beta\nalpha");
+        Ok(())
+    }
+
+    #[test]
+    fn replace_all_handles_multibyte_text() -> R {
+        let (_g, root) = fixture()?;
+        let mut t = T::new(&root, None, false);
+        // Cursor at char col 1 of "Xé" is byte offset 1. After replacing `X`
+        // with an empty replacement the new source is "é" (2 bytes), so
+        // restoring the cursor must clamp to a UTF-8 char boundary, not slice
+        // mid-character.
+        t.paste("Xé")
+            .send(k(KeyCode::Left))
+            .send(ctrl('f'))
+            .typed("X")
+            .send(k(KeyCode::Tab))
+            .send(key(
+                KeyCode::Char('R'),
+                KeyModifiers::CONTROL | KeyModifiers::SHIFT,
+            ));
+        assert_eq!(t.app.source(), "é");
         Ok(())
     }
 ```
