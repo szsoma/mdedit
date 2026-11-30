@@ -2571,7 +2571,7 @@ mod tests {
         t.send(ctrl('f')).typed("cat");
         t.send(k(KeyCode::Tab)).typed("fox").send(ctrl('r'));
         assert_eq!(t.app.source(), "fox dog cat");
-        t.typed("!");
+        t.send(k(KeyCode::Esc)).send(k(KeyCode::End)).typed("!");
         assert_eq!(t.app.source(), "fox dog cat!");
         t.send(ctrl('z'));
         assert_eq!(t.app.source(), "fox dog cat", "first undo removes the typed '!'");
