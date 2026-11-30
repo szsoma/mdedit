@@ -64,18 +64,18 @@
 ### Task 1: Land the fast-edit keys (V3-01)
 
 **Files:**
-- Modify: `src/app.rs:965-1028` (`handle_source_key`, `delete_to_line_start`, `move_line`), `src/app.rs:1445-1459` (`fast_edit_keys` test)
+- Modify: `src/app.rs` (`handle_source_key`, `delete_to_line_start`, `move_line`, and the `fast_edit_keys` tests)
 - Modify: `src/ui.rs:30-71` (`HELP`), `src/cli.rs:17-19` (`USAGE`), `README.md:69-95` (Keys table)
 - Commit: `README.md`, `src/app.rs`, `src/ui.rs`, `src/cli.rs`
 
-The uncommitted work already implements these commands behind `Opt`/`Cmd` chords. This task keeps those chords as **optional secondary aliases only** and makes the documented, canonical chords plain `Ctrl` keys. No new modules, no behaviour change beyond aliases.
+The uncommitted work already implements these commands behind `Opt`/`Cmd` chords. This task keeps those chords as **optional secondary aliases only** and makes the documented, canonical chords plain `Ctrl` keys. No new modules. This task also includes the code-review fixes: `move_line` becomes a single two-row replacement (preserving blank lines and trailing newlines) and delete chords consume an active selection instead of discarding it. Multi-step undo for a line move is grouped in Task 2.
 
 - [ ] **Step 1: Note the baseline**
 
 Run: `rtk cargo test`
 Expected: 63 tests pass (the uncommitted `fast_edit_keys` test is among them).
 
-- [ ] **Step 2: Replace `handle_source_key` in `src/app.rs` (lines 965-1002) with the canonical version**
+- [ ] **Step 2: Replace `handle_source_key`, `delete_to_line_start` and `move_line` in `src/app.rs` with the canonical versions**
 
 ```rust
     fn handle_source_key(&mut self, key: KeyEvent) {
@@ -87,32 +87,28 @@ Expected: 63 tests pass (the uncommitted `fast_edit_keys` test is among them).
             return;
         }
         match key.code {
-            // Canonical Ctrl+U and Ctrl+K; verified Cmd aliases are optional extras.
+            // Canonical Ctrl+U and Ctrl+K; secondary Cmd aliases pending manual verification.
             KeyCode::Char('u') if ctrl && !alt => self.delete_to_line_start(),
             KeyCode::Backspace if sup => self.delete_to_line_start(),
             KeyCode::Char('k') if ctrl && !alt => {
-                self.editor.cancel_selection();
                 self.editor.delete_line_by_end();
             }
             KeyCode::Delete if sup => {
-                self.editor.cancel_selection();
                 self.editor.delete_line_by_end();
             }
-            // Ctrl+W (and the verified Option/Cmd+Backspace aliases): previous word.
+            // Ctrl+W (and optional Opt/Cmd+Backspace aliases): previous word.
             KeyCode::Char('w') if ctrl && !alt => {
-                self.editor.cancel_selection();
                 self.editor.delete_word();
             }
             KeyCode::Backspace if alt || ctrl => {
-                self.editor.cancel_selection();
                 self.editor.delete_word();
             }
-            // Ctrl+Delete (and the verified Option+Delete alias): next word.
+            // Ctrl+Delete (and optional Opt+Delete alias): next word.
             KeyCode::Delete if alt || ctrl => {
-                self.editor.cancel_selection();
                 self.editor.delete_next_word();
             }
-            // Verified Cmd+arrow aliases; Ctrl+arrows and Ctrl+A/E are the canonical jumps.
+            // Optional Cmd+arrow aliases, pending manual verification; Ctrl+arrows and
+            // Ctrl+A/E are the canonical jumps.
             KeyCode::Left if sup => self.editor.move_cursor(CursorMove::Head),
             KeyCode::Right if sup => self.editor.move_cursor(CursorMove::End),
             KeyCode::Up if sup => self.editor.move_cursor(CursorMove::Top),
@@ -124,11 +120,48 @@ Expected: 63 tests pass (the uncommitted `fast_edit_keys` test is among them).
             }
         }
     }
+
+    fn delete_to_line_start(&mut self) {
+        self.editor.delete_line_by_head();
+    }
+
+    /// Swap the current line with its neighbour, keeping the cursor on the moved line.
+    /// One replacement over both rows preserves empty lines and trailing newlines.
+    fn move_line(&mut self, up: bool) {
+        let (row, col) = self.editor.cursor();
+        let lines = self.editor.lines();
+        // A trailing empty line represents a final newline in the editable text;
+        // it is not a real line to swap with.
+        let real = if lines.len() > 1 && lines.last().is_some_and(String::is_empty) {
+            lines.len() - 1
+        } else {
+            lines.len()
+        };
+        if row >= real || (up && row == 0) || (!up && row + 1 >= real) {
+            return;
+        }
+        let upper = if up { row - 1 } else { row };
+        let lower = upper + 1;
+        let lower_cols = to_u16(lines[lower].chars().count());
+        let first = lines[upper].clone();
+        let second = lines[lower].clone();
+        let target = if up { upper } else { lower };
+
+        self.editor.cancel_selection();
+        self.editor
+            .move_cursor(CursorMove::Jump(to_u16(upper), 0));
+        self.editor.start_selection();
+        self.editor
+            .move_cursor(CursorMove::Jump(to_u16(lower), lower_cols));
+        self.editor.insert_str(format!("{second}\n{first}"));
+        self.editor
+            .move_cursor(CursorMove::Jump(to_u16(target), to_u16(col)));
+    }
 ```
 
-`TextArea::input` returns `bool`, so the default arm uses a block to keep the match's type `()`. `Ctrl+A`, `Ctrl+E`, `Ctrl+←` and `Ctrl+→` already reach `self.editor.input(key)` in the default arm and map to the textarea's line-start, line-end and word-jump bindings; no extra code is needed. `delete_to_line_start` and `move_line` keep exactly their current bodies.
+`TextArea::input` returns `bool`, so the default arm uses a block to keep the match's type `()`. `Ctrl+A`, `Ctrl+E`, `Ctrl+←` and `Ctrl+→` reach `self.editor.input(key)` in the default arm and map to the textarea's line-start, line-end and word-jump bindings. **No delete arm calls `cancel_selection()`**: each widget delete method begins with `delete_selection(false)`, so an active selection is consumed instead of silently discarded. `move_line` legitimately cancels the selection because it operates on rows. These bodies replace the WIP versions (the old `move_line` chained `delete_line_by_end()`/`delete_char()`, which joined and dropped blank lines, and the old delete arms discarded selections).
 
-- [ ] **Step 3: Replace the `fast_edit_keys` test in `src/app.rs` (lines 1445-1459)**
+- [ ] **Step 3: Replace the `fast_edit_keys` test and add the regression test in `src/app.rs`**
 
 ```rust
     #[test]
@@ -159,13 +192,52 @@ Expected: 63 tests pass (the uncommitted `fast_edit_keys` test is among them).
         assert_eq!(d.app.source(), " two");
         Ok(())
     }
+
+    #[test]
+    fn fast_edit_keys_preserve_blank_lines_and_selections() -> R {
+        let (_g, root) = fixture()?;
+        // A blank neighbour must survive a line move (no joined or dropped lines).
+        let mut blank = T::new(&root, None, false);
+        blank.paste("A\n\nC")
+            .send(k(KeyCode::Home))
+            .send(k(KeyCode::Up))
+            .send(k(KeyCode::Up))
+            .send(key(KeyCode::Down, KeyModifiers::CONTROL));
+        assert_eq!(blank.app.source(), "\nA\nC");
+
+        // The trailing empty line is not a swap target.
+        let mut tail = T::new(&root, None, false);
+        tail.paste("A\nB\n")
+            .send(k(KeyCode::Up))
+            .send(key(KeyCode::Down, KeyModifiers::CONTROL));
+        assert_eq!(tail.app.source(), "A\nB\n");
+
+        // Ctrl+K consumes a selection instead of discarding it.
+        let mut sel = T::new(&root, None, false);
+        sel.paste("one two").send(k(KeyCode::Home));
+        for _ in 0..3 {
+            sel.send(key(KeyCode::Right, KeyModifiers::SHIFT));
+        }
+        sel.send(ctrl('k'));
+        assert_eq!(sel.app.source(), " two");
+
+        // Ctrl+W consumes a selection too.
+        let mut sel2 = T::new(&root, None, false);
+        sel2.paste("one two").send(k(KeyCode::Home));
+        for _ in 0..7 {
+            sel2.send(key(KeyCode::Right, KeyModifiers::SHIFT));
+        }
+        sel2.send(ctrl('w'));
+        assert_eq!(sel2.app.source(), "");
+        Ok(())
+    }
 ```
 
-The `kill` fixture is deliberately not named `k`, because `k()` is the test module's key-helper function; shadowing it would break `send(k(KeyCode::Home))`.
+The `kill` fixture is deliberately not named `k`, because `k()` is the test module's key-helper function; shadowing it would break `send(k(KeyCode::Home))`. The second test is the regression gate for the review findings: blank lines, trailing newlines and selection consumption.
 
 - [ ] **Step 4: Run the test**
 
-Run: `rtk cargo test app::tests::fast_edit_keys`
+Run: `rtk cargo test app::tests::fast_edit`
 Expected: PASS.
 
 - [ ] **Step 5: Replace the four uncommitted `HELP` rows in `src/ui.rs` (lines 38-42)**
@@ -698,27 +770,22 @@ Replace `handle_source_key` (the Task 1 version) with this grouped version, so e
                 true
             }
             KeyCode::Char('k') if ctrl && !alt => {
-                self.editor.cancel_selection();
                 self.editor.delete_line_by_end();
                 true
             }
             KeyCode::Delete if sup => {
-                self.editor.cancel_selection();
                 self.editor.delete_line_by_end();
                 true
             }
             KeyCode::Char('w') if ctrl && !alt => {
-                self.editor.cancel_selection();
                 self.editor.delete_word();
                 true
             }
             KeyCode::Backspace if alt || ctrl => {
-                self.editor.cancel_selection();
                 self.editor.delete_word();
                 true
             }
             KeyCode::Delete if alt || ctrl => {
-                self.editor.cancel_selection();
                 self.editor.delete_next_word();
                 true
             }
