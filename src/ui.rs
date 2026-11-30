@@ -20,9 +20,10 @@ use ratatui::{
 };
 
 use crate::{
-    app::{App, ConfirmKind, Focus, Layout, LineField, PreviewScroll, Prompt},
+    app::{App, ConfirmKind, FindField, Focus, Layout, LineField, PreviewScroll, Prompt},
     diff::LineTag,
     document::{DiskState, abbreviate},
+    editing,
     navigator::{NavTab, Navigator},
     picker::FilePicker,
 };
@@ -39,7 +40,8 @@ const HELP: &[(&str, &str)] = &[
     ("Ctrl+U / Ctrl+K", "Delete to line start / end"),
     ("Ctrl+↑ / Ctrl+↓", "Move the line up / down"),
     ("Ctrl+A / Ctrl+E · Ctrl+← →", "Line start/end · word jumps"),
-    ("Ctrl+F", "Find (Enter next, Shift+Enter previous)"),
+    ("Ctrl+F", "Find & Replace (Tab switches field)"),
+    ("Ctrl+R / Ctrl+Shift+R", "Replace current / replace all"),
     (
         "F5 · Ctrl+N",
         "Navigator, or follow the link under the cursor",
@@ -425,7 +427,7 @@ fn draw(frame: &mut Frame<'_>, app: &mut App, preview: &mut Preview) {
     match app.prompt() {
         Some(Prompt::Navigator(nav)) => draw_navigator(frame, app, nav),
         Some(Prompt::Files(p)) => draw_files(frame, p),
-        Some(prompt) => draw_prompt(frame, prompt, preview.home.as_deref()),
+        Some(prompt) => draw_prompt(frame, prompt, &app.source(), preview.home.as_deref()),
         None => {}
     }
 }
@@ -607,7 +609,12 @@ type PromptView<'a> = (
     Option<(&'a str, &'a LineField, u16)>,
 );
 
-fn draw_prompt(frame: &mut Frame<'_>, prompt: &Prompt, home: Option<&Path>) {
+fn draw_prompt(
+    frame: &mut Frame<'_>,
+    prompt: &Prompt,
+    source: &str,
+    home: Option<&Path>,
+) {
     let screen = frame.area();
     let width = screen.width.saturating_sub(4).min(76);
     let (title, lines, cursor): PromptView<'_> = match prompt {
@@ -628,15 +635,40 @@ fn draw_prompt(frame: &mut Frame<'_>, prompt: &Prompt, home: Option<&Path>) {
                 Some(("Name   ", field, 1)),
             )
         }
-        Prompt::Find { field } => (
-            "Find",
-            vec![
-                field_line("Find ", field),
-                Line::default(),
-                Line::from("Enter next · Shift+Enter previous · Esc close").fg(Color::DarkGray),
-            ],
-            Some(("Find ", field, 0)),
-        ),
+        Prompt::Find { query, replacement, focus, case_sensitive } => {
+            let count = editing::find_matches(source, &query.text, *case_sensitive).len();
+            let case_color = if *focus == FindField::Case {
+                Color::Cyan
+            } else {
+                Color::DarkGray
+            };
+            let cursor = match *focus {
+                FindField::Query => Some(("Find    ", query, 0)),
+                FindField::Replacement => Some(("Replace ", replacement, 1)),
+                FindField::Case => None,
+            };
+            (
+                "Find & Replace",
+                vec![
+                    field_line("Find    ", query),
+                    field_line("Replace ", replacement),
+                    Line::from(vec![
+                        Span::raw("Match case ").fg(Color::DarkGray),
+                        Span::raw(if *case_sensitive { "[x] on" } else { "[ ] off" })
+                            .fg(case_color),
+                        Span::raw(format!("   {count} matches")).fg(Color::DarkGray),
+                    ]),
+                    Line::default(),
+                    Line::from(
+                        "Enter next · Shift+Enter previous · Ctrl+R replace · Ctrl+Shift+R all",
+                    )
+                    .fg(Color::DarkGray),
+                    Line::from("Tab switch field · Space toggles case · Esc close")
+                        .fg(Color::DarkGray),
+                ],
+                cursor,
+            )
+        }
         Prompt::Confirm {
             kind,
             selected,
@@ -1255,6 +1287,19 @@ mod tests {
         for needle in ["Ctrl+N", "Ctrl+B", "Space/x", "] ["] {
             assert!(text.contains(needle), "{needle} missing:\n{text}");
         }
+        Ok(())
+    }
+
+    #[test]
+    fn draws_find_replace_prompt() -> R {
+        let (_g, root) = fixture()?;
+        let mut t = T::new(&root, None, false, None, 120, 20);
+        t.send(Event::Key(KeyEvent::new(KeyCode::Char('f'), KeyModifiers::CONTROL)));
+        t.send(Event::Key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE)));
+        let buf = t.draw().clone();
+        assert!(find(&buf, 0..120, "Find & Replace").is_some(), "{}", screen(&buf));
+        assert!(find(&buf, 0..120, "Replace").is_some(), "{}", screen(&buf));
+        assert!(find(&buf, 0..120, "Match case").is_some(), "{}", screen(&buf));
         Ok(())
     }
 }

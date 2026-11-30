@@ -4,6 +4,7 @@ mod clipboard;
 mod config;
 mod diff;
 mod document;
+mod editing;
 mod navigator;
 mod outline;
 mod picker;

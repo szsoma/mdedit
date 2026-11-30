@@ -24,6 +24,7 @@ use crate::{
     stdin::StdinStream,
     workspace,
 };
+use crate::editing;
 
 pub(crate) const SPLIT_MIN_COLUMNS: u16 = 100;
 const POLL_INTERVAL: Duration = Duration::from_millis(250);
@@ -147,6 +148,13 @@ impl ConfirmKind {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum FindField {
+    Query,
+    Replacement,
+    Case,
+}
+
 #[derive(Debug)]
 pub(crate) enum Prompt {
     Path {
@@ -161,7 +169,10 @@ pub(crate) enum Prompt {
         pending: Option<(SaveTicket, SavePurpose)>,
     },
     Find {
-        field: LineField,
+        query: LineField,
+        replacement: LineField,
+        focus: FindField,
+        case_sensitive: bool,
     },
     Help,
     Navigator(Navigator),
@@ -206,6 +217,9 @@ pub(crate) struct App {
     scroll_queue: VecDeque<PreviewScroll>,
     last_poll: Option<Instant>,
     last_query: String,
+    /// Undo group for the most recent v3 command, and its pending redo.
+    edit_group: Option<EditGroup>,
+    edit_redo: Option<EditGroup>,
     wrap: WrapMode,
     pub(crate) config: Config,
     stream: Option<StdinStream>,
@@ -227,6 +241,11 @@ pub(crate) struct App {
 
 fn ctrl_char(key: &KeyEvent, c: char) -> bool {
     key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char(c)
+}
+
+fn ctrl_letter(key: &KeyEvent, c: char) -> bool {
+    key.modifiers.contains(KeyModifiers::CONTROL)
+        && matches!(key.code, KeyCode::Char(x) if x.eq_ignore_ascii_case(&c))
 }
 
 fn plain(key: &KeyEvent) -> bool {
@@ -282,6 +301,11 @@ fn list_continuation(line: &str) -> Option<(String, usize)> {
     Some((format!("{indent}{next}"), indent_len + marker_len))
 }
 
+struct EditGroup {
+    before: String,
+    after: String,
+}
+
 impl App {
     pub(crate) fn new(document: Document, read_only: bool, clipboard: Box<dyn Clipboard>) -> Self {
         let editor = build_editor(document.saved_source(), WrapMode::WordOrGlyph);
@@ -305,6 +329,8 @@ impl App {
             scroll_queue: VecDeque::new(),
             last_poll: None,
             last_query: String::new(),
+            edit_group: None,
+            edit_redo: None,
             wrap: WrapMode::WordOrGlyph,
             config: Config::default(),
             stream: None,
@@ -659,8 +685,14 @@ impl App {
     fn handle_paste(&mut self, text: &str) {
         let editable = !self.read_only && self.focus() == Focus::Source;
         match &mut self.prompt {
-            Some(Prompt::Path { field, .. } | Prompt::Find { field }) => {
-                field.insert(&text.replace('\n', " "))
+            Some(Prompt::Path { field, .. }) => field.insert(&text.replace('\n', " ")),
+            Some(Prompt::Find { query, replacement, focus, .. }) => {
+                let text = text.replace('\n', " ");
+                match *focus {
+                    FindField::Query => query.insert(&text),
+                    FindField::Replacement => replacement.insert(&text),
+                    FindField::Case => {}
+                }
             }
             Some(Prompt::Navigator(nav)) => nav.filter.insert(&text.replace('\n', " ")),
             Some(Prompt::Files(p)) => p.filter.insert(&text.replace('\n', " ")),
@@ -764,6 +796,8 @@ impl App {
             self.open_navigator(NavTab::Changes);
         } else if plain(&key) && matches!(key.code, KeyCode::Char(']' | '[')) {
             self.step_change(key.code == KeyCode::Char(']'));
+        } else if ctrl_char(&key, 'f') {
+            self.open_find();
         } else if let Some(intent) = Self::scroll_intent(&key, true) {
             self.queue_scroll(intent);
         }
@@ -794,20 +828,18 @@ impl App {
         } else if ctrl_char(key, 'g') || key.code == KeyCode::F(1) {
             self.prompt = Some(Prompt::Help);
         } else if ctrl_char(key, 'f') {
-            self.prompt = Some(Prompt::Find {
-                field: LineField::new(self.last_query.clone()),
-            });
+            self.open_find();
         } else if ctrl_char(key, 'l') {
             self.request_reload();
         } else if ctrl_char(key, 'v') {
             // Deliberately unbound: the textarea would page down. Paste is Cmd+V.
         } else if ctrl_char(key, 'z') {
             if source_focus {
-                self.editor.undo();
+                self.undo_edit();
             }
         } else if ctrl_char(key, 'y') {
             if source_focus {
-                self.editor.redo();
+                self.redo_edit();
             }
         } else if ctrl_char(key, 'c') {
             self.copy_selection(false);
@@ -963,6 +995,7 @@ impl App {
     }
 
     fn handle_source_key(&mut self, key: KeyEvent) {
+        let before = self.source();
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         let alt = key.modifiers.contains(KeyModifiers::ALT);
         let sup = key.modifiers.contains(KeyModifiers::SUPER);
@@ -970,38 +1003,66 @@ impl App {
             self.markdown_enter();
             return;
         }
-        match key.code {
-            // Canonical Ctrl+U and Ctrl+K; secondary Cmd aliases pending manual verification.
-            KeyCode::Char('u') if ctrl && !alt => self.delete_to_line_start(),
-            KeyCode::Backspace if sup => self.delete_to_line_start(),
+        let grouped = match key.code {
+            KeyCode::Char('u') if ctrl && !alt => {
+                self.delete_to_line_start();
+                true
+            }
+            KeyCode::Backspace if sup => {
+                self.delete_to_line_start();
+                true
+            }
             KeyCode::Char('k') if ctrl && !alt => {
                 self.editor.delete_line_by_end();
+                true
             }
             KeyCode::Delete if sup => {
                 self.editor.delete_line_by_end();
+                true
             }
-            // Ctrl+W (and optional Opt/Cmd+Backspace aliases): previous word.
             KeyCode::Char('w') if ctrl && !alt => {
                 self.editor.delete_word();
+                true
             }
             KeyCode::Backspace if alt || ctrl => {
                 self.editor.delete_word();
+                true
             }
-            // Ctrl+Delete (and optional Opt+Delete alias): next word.
             KeyCode::Delete if alt || ctrl => {
                 self.editor.delete_next_word();
+                true
             }
-            // Optional Cmd+arrow aliases, pending manual verification; Ctrl+arrows and
-            // Ctrl+A/E are the canonical jumps.
-            KeyCode::Left if sup => self.editor.move_cursor(CursorMove::Head),
-            KeyCode::Right if sup => self.editor.move_cursor(CursorMove::End),
-            KeyCode::Up if sup => self.editor.move_cursor(CursorMove::Top),
-            KeyCode::Down if sup => self.editor.move_cursor(CursorMove::Bottom),
-            KeyCode::Up if alt || ctrl => self.move_line(true),
-            KeyCode::Down if alt || ctrl => self.move_line(false),
+            KeyCode::Left if sup => {
+                self.editor.move_cursor(CursorMove::Head);
+                true
+            }
+            KeyCode::Right if sup => {
+                self.editor.move_cursor(CursorMove::End);
+                true
+            }
+            KeyCode::Up if sup => {
+                self.editor.move_cursor(CursorMove::Top);
+                true
+            }
+            KeyCode::Down if sup => {
+                self.editor.move_cursor(CursorMove::Bottom);
+                true
+            }
+            KeyCode::Up if alt || ctrl => {
+                self.move_line(true);
+                true
+            }
+            KeyCode::Down if alt || ctrl => {
+                self.move_line(false);
+                true
+            }
             _ => {
                 self.editor.input(key);
+                false
             }
+        };
+        if grouped {
+            self.record_group(before);
         }
     }
 
@@ -1107,17 +1168,64 @@ impl App {
                     });
                 }
             },
-            Prompt::Find { mut field } => {
+            Prompt::Find {
+                mut query,
+                mut replacement,
+                mut focus,
+                mut case_sensitive,
+            } => {
                 if key.code == KeyCode::Esc {
                     let _ = self.editor.set_search_pattern("");
-                } else if key.code == KeyCode::Enter || ctrl_char(&key, 'f') {
-                    let back = key.modifiers.contains(KeyModifiers::SHIFT);
-                    self.find(&field.text, back);
-                    self.prompt = Some(Prompt::Find { field });
-                } else {
-                    field.handle(&key);
-                    self.prompt = Some(Prompt::Find { field });
+                    return;
                 }
+                if matches!(key.code, KeyCode::Tab | KeyCode::BackTab) {
+                    focus = match (focus, key.code) {
+                        (FindField::Query, KeyCode::Tab) => FindField::Replacement,
+                        (FindField::Replacement, KeyCode::Tab) => FindField::Case,
+                        (FindField::Case, KeyCode::Tab) => FindField::Query,
+                        (FindField::Query, _) => FindField::Case,
+                        (FindField::Case, _) => FindField::Replacement,
+                        (FindField::Replacement, _) => FindField::Query,
+                    };
+                } else if key.code == KeyCode::Char(' ') && focus == FindField::Case {
+                    case_sensitive = !case_sensitive;
+                    self.set_highlight(&query.text, case_sensitive);
+                } else if key.code == KeyCode::Enter || ctrl_letter(&key, 'f') {
+                    let back = key.modifiers.contains(KeyModifiers::SHIFT);
+                    self.find_with(&query.text, case_sensitive, back);
+                } else if ctrl_letter(&key, 'r') {
+                    if self.read_only {
+                        self.set_status("Read-only — open without --view to edit", true);
+                    } else if key.modifiers.contains(KeyModifiers::SHIFT) {
+                        self.replace_all(&query.text, &replacement.text, case_sensitive);
+                    } else {
+                        self.replace_current(&query.text, &replacement.text, case_sensitive);
+                    }
+                } else if ctrl_letter(&key, 'z') {
+                    // `handle_key` sends every key here while a prompt is open, so
+                    // undo/redo must be reachable from the prompt too (V3-02 tests).
+                    self.undo_edit();
+                } else if ctrl_letter(&key, 'y') {
+                    self.redo_edit();
+                } else {
+                    match focus {
+                        FindField::Query => {
+                            query.handle(&key);
+                            self.last_query = query.text.clone();
+                            self.set_highlight(&query.text, case_sensitive);
+                        }
+                        FindField::Replacement => {
+                            replacement.handle(&key);
+                        }
+                        FindField::Case => {}
+                    }
+                }
+                self.prompt = Some(Prompt::Find {
+                    query,
+                    replacement,
+                    focus,
+                    case_sensitive,
+                });
             }
             Prompt::Confirm {
                 kind,
@@ -1192,17 +1300,28 @@ impl App {
         }
     }
 
+    // Case-insensitive `find` wrapper kept from the v3 plan. Step 9 rewires the
+    // Find prompt to `find_with` (for case control), so no in-tree caller remains.
+    #[allow(dead_code)]
     fn find(&mut self, query: &str, back: bool) {
-        self.last_query = query.to_owned();
+        self.find_with(query, false, back);
+    }
+
+    fn set_highlight(&mut self, query: &str, case_sensitive: bool) {
         if query.is_empty() {
             let _ = self.editor.set_search_pattern("");
             return;
         }
-        if let Err(e) = self
+        let prefix = if case_sensitive { "" } else { "(?i)" };
+        let _ = self
             .editor
-            .set_search_pattern(format!("(?i){}", regex::escape(query)))
-        {
-            self.set_status(format!("Search failed: {e}"), true);
+            .set_search_pattern(format!("{prefix}{}", regex::escape(query)));
+    }
+
+    fn find_with(&mut self, query: &str, case_sensitive: bool, back: bool) {
+        self.last_query = query.to_owned();
+        self.set_highlight(query, case_sensitive);
+        if query.is_empty() {
             return;
         }
         let found = if back {
@@ -1215,6 +1334,141 @@ impl App {
         } else {
             self.set_status("No match", true);
         }
+    }
+
+    /// Apply one pure edit as a single, grouped undo step.
+    fn apply_edit(&mut self, edit: editing::Edit) {
+        let before = self.source();
+        let deleted = edit.start != edit.end;
+        self.editor.cancel_selection();
+        self.editor
+            .move_cursor(CursorMove::Jump(to_u16(edit.start.row), to_u16(edit.start.col)));
+        if deleted {
+            self.editor.start_selection();
+            self.editor
+                .move_cursor(CursorMove::Jump(to_u16(edit.end.row), to_u16(edit.end.col)));
+            self.editor.insert_str(""); // one history push: remove the range
+        }
+        if !edit.text.is_empty() {
+            self.editor.insert_str(&edit.text); // one history push: insert
+        }
+        if let Some(sel) = edit.selection {
+            self.editor
+                .move_cursor(CursorMove::Jump(to_u16(sel.start.row), to_u16(sel.start.col)));
+            self.editor.start_selection();
+            self.editor
+                .move_cursor(CursorMove::Jump(to_u16(sel.end.row), to_u16(sel.end.col)));
+        } else {
+            self.editor.cancel_selection();
+            self.editor
+                .move_cursor(CursorMove::Jump(to_u16(edit.cursor.row), to_u16(edit.cursor.col)));
+        }
+        self.record_group(before);
+    }
+
+    /// Record one user-visible edit as a single undo step. The widget may have
+    /// pushed several history entries (delete + insert); undo/redo therefore walk
+    /// them until the source matches the snapshot, with a safe iteration cap.
+    fn record_group(&mut self, before: String) {
+        let after = self.source();
+        if after != before {
+            self.edit_group = Some(EditGroup { before, after });
+            self.edit_redo = None;
+        }
+    }
+
+    fn undo_edit(&mut self) {
+        match self.edit_group.take() {
+            Some(g) if g.after == self.source() => {
+                for _ in 0..16 {
+                    if self.source() == g.before || !self.editor.undo() {
+                        break;
+                    }
+                }
+                self.edit_redo = Some(g);
+            }
+            _ => {
+                self.edit_redo = None;
+                self.editor.undo();
+            }
+        }
+    }
+
+    fn redo_edit(&mut self) {
+        match self.edit_redo.take() {
+            Some(g) if g.before == self.source() => {
+                for _ in 0..16 {
+                    if self.source() == g.after || !self.editor.redo() {
+                        break;
+                    }
+                }
+                self.edit_group = Some(g);
+            }
+            _ => {
+                self.edit_group = None;
+                self.editor.redo();
+            }
+        }
+    }
+
+    fn open_find(&mut self) {
+        let query = self.last_query.clone();
+        self.set_highlight(&query, false);
+        self.prompt = Some(Prompt::Find {
+            query: LineField::new(query),
+            replacement: LineField::default(),
+            focus: FindField::Query,
+            case_sensitive: false,
+        });
+    }
+
+    fn replace_current(&mut self, query: &str, replacement: &str, case_sensitive: bool) {
+        let source = self.source();
+        let matches = editing::find_matches(&source, query, case_sensitive);
+        let (row, col) = (self.editor.cursor().0, self.editor.cursor().1);
+        let cur = editing::Position::new(row, col);
+        let Some(m) = matches
+            .iter()
+            .copied()
+            .find(|m| editing::at_or_before(cur, m.start))
+            .or_else(|| matches.first().copied())
+        else {
+            self.set_status("No match", true);
+            return;
+        };
+        let lines: Vec<String> = self.editor.lines().to_vec();
+        let a = editing::to_offset(&lines, m.start);
+        let b = editing::to_offset(&lines, m.end);
+        let new_source = format!("{}{}{}", &source[..a], replacement, &source[b..]);
+        self.apply_edit(editing::Edit {
+            start: m.start,
+            end: m.end,
+            text: replacement.to_owned(),
+            cursor: editing::from_offset(&new_source, a + replacement.len()),
+            selection: None,
+        });
+        self.find_with(query, case_sensitive, false);
+        self.set_status("Replaced 1 match", false);
+    }
+
+    fn replace_all(&mut self, query: &str, replacement: &str, case_sensitive: bool) {
+        let source = self.source();
+        let n = editing::find_matches(&source, query, case_sensitive).len();
+        let lines: Vec<String> = self.editor.lines().to_vec();
+        let (row, col) = (self.editor.cursor().0, self.editor.cursor().1);
+        let off = editing::to_offset(&lines, editing::Position::new(row, col));
+        let Some(edit) = editing::replace_all_edit(&source, query, replacement, case_sensitive)
+        else {
+            self.set_status("No match", true);
+            return;
+        };
+        self.apply_edit(edit);
+        let new_source = self.source();
+        let p = editing::from_offset(&new_source, off.min(new_source.len()));
+        self.editor
+            .move_cursor(CursorMove::Jump(to_u16(p.row), to_u16(p.col)));
+        self.set_highlight(query, case_sensitive);
+        self.set_status(format!("Replaced {n} matches"), false);
     }
 
     // ----- saving -----
@@ -2157,6 +2411,89 @@ mod tests {
         assert_eq!(t.app.source(), "lost work\n", "Esc restores");
         assert!(t.app.is_dirty());
         assert!(!orphan.exists());
+        Ok(())
+    }
+
+    #[test]
+    fn find_replace_prompt_edits_and_undos() -> R {
+        let (_g, root) = fixture()?;
+        let mut t = T::new(&root, None, false);
+        t.paste("cat dog cat");
+        t.send(ctrl('f')).typed("cat");
+        match t.app.prompt() {
+            Some(Prompt::Find { query, focus, case_sensitive, .. }) => {
+                assert_eq!(query.text, "cat");
+                assert_eq!(*focus, FindField::Query);
+                assert!(!*case_sensitive);
+            }
+            other => panic!("{other:?}"),
+        }
+        t.send(k(KeyCode::Tab)).typed("fox").send(ctrl('r'));
+        assert_eq!(t.app.source(), "fox dog cat");
+        assert_eq!(t.status(), "Replaced 1 match");
+        t.send(ctrl('z'));
+        assert_eq!(t.app.source(), "cat dog cat", "one undo step");
+        t.send(ctrl('y'));
+        assert_eq!(t.app.source(), "fox dog cat");
+        t.send(key(
+            KeyCode::Char('R'),
+            KeyModifiers::CONTROL | KeyModifiers::SHIFT,
+        ));
+        assert_eq!(t.app.source(), "fox dog fox");
+        assert_eq!(t.status(), "Replaced 1 matches");
+        t.send(ctrl('z'));
+        assert_eq!(t.app.source(), "fox dog cat");
+        t.send(k(KeyCode::Esc));
+        assert!(t.app.prompt().is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn case_toggle_and_read_only_replace() -> R {
+        let (_g, root) = fixture()?;
+        fs::write(root.join("c.md"), "Cat cat")?;
+        let mut t = T::new(&root, Some("c.md"), false);
+        t.send(ctrl('f'))
+            .typed("cat")
+            .send(k(KeyCode::Tab))
+            .send(k(KeyCode::Tab))
+            .send(k(KeyCode::Char(' ')));
+        match t.app.prompt() {
+            Some(Prompt::Find { focus, case_sensitive, .. }) => {
+                assert_eq!(*focus, FindField::Case);
+                assert!(*case_sensitive);
+            }
+            other => panic!("{other:?}"),
+        }
+        t.send(k(KeyCode::Esc));
+
+        let mut v = T::new(&root, Some("c.md"), true);
+        v.send(ctrl('f')).typed("Cat").send(ctrl('r'));
+        assert_eq!(v.status(), "Read-only — open without --view to edit");
+        assert_eq!(v.app.source(), "Cat cat");
+
+        let mut d = T::new(&root, None, false);
+        d.paste("nothing here")
+            .send(ctrl('f'))
+            .typed("zzz")
+            .send(ctrl('r'));
+        assert_eq!(d.status(), "No match");
+        Ok(())
+    }
+
+    #[test]
+    fn fast_edit_move_line_is_one_undo_step() -> R {
+        let (_g, root) = fixture()?;
+        let mut t = T::new(&root, None, false);
+        t.paste("alpha\nbeta")
+            .send(k(KeyCode::Home))
+            .send(k(KeyCode::Up))
+            .send(key(KeyCode::Down, KeyModifiers::CONTROL));
+        assert_eq!(t.app.source(), "beta\nalpha");
+        t.send(ctrl('z'));
+        assert_eq!(t.app.source(), "alpha\nbeta", "one undo step");
+        t.send(ctrl('y'));
+        assert_eq!(t.app.source(), "beta\nalpha");
         Ok(())
     }
 }
