@@ -1291,6 +1291,8 @@ impl App {
             (ConfirmKind::Quit, "Save") => self.save(SavePurpose::Quit),
             (ConfirmKind::Quit, "Discard") => {
                 self.editor = build_editor(self.document.saved_source(), self.wrap);
+                self.edit_groups.clear();
+                self.edit_redos.clear();
                 self.begin_quit();
             }
             (ConfirmKind::Overwrite, "Overwrite") => {
@@ -1388,41 +1390,45 @@ impl App {
     }
 
     fn undo_edit(&mut self) {
-        if let Some(g) = self.edit_groups.last() {
-            if g.after == self.source() {
-                let g = self.edit_groups.pop().unwrap();
+        let g = self.edit_groups.pop();
+        match g {
+            Some(g) if g.after == self.source() => {
                 for _ in 0..16 {
                     if self.source() == g.before || !self.editor.undo() {
                         break;
                     }
                 }
                 self.edit_redos.push(g);
-                return;
-            } else {
-                self.edit_groups.pop();
+            }
+            Some(g) => {
+                self.edit_groups.push(g);
+                self.editor.undo();
+            }
+            None => {
+                self.editor.undo();
             }
         }
-        self.edit_redos.clear();
-        self.editor.undo();
     }
 
     fn redo_edit(&mut self) {
-        if let Some(g) = self.edit_redos.last() {
-            if g.before == self.source() {
-                let g = self.edit_redos.pop().unwrap();
+        let g = self.edit_redos.pop();
+        match g {
+            Some(g) if g.before == self.source() => {
                 for _ in 0..16 {
                     if self.source() == g.after || !self.editor.redo() {
                         break;
                     }
                 }
                 self.edit_groups.push(g);
-                return;
-            } else {
-                self.edit_redos.pop();
+            }
+            Some(g) => {
+                self.edit_redos.push(g);
+                self.editor.redo();
+            }
+            None => {
+                self.editor.redo();
             }
         }
-        self.edit_groups.clear();
-        self.editor.redo();
     }
 
     fn open_find(&mut self) {
