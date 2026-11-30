@@ -53,7 +53,9 @@ pub(crate) fn to_offset(lines: &[String], p: Position) -> usize {
 
 /// Char position of a byte offset in `source`.
 pub(crate) fn from_offset(source: &str, off: usize) -> Position {
-    let prefix = &source[..off.min(source.len())];
+    let off = off.min(source.len());
+    let off = (0..=off).rev().find(|&i| source.is_char_boundary(i)).unwrap_or(0);
+    let prefix = &source[..off];
     let row = prefix.matches('\n').count();
     let line_start = prefix.rfind('\n').map_or(0, |i| i + 1);
     Position::new(row, prefix[line_start..].chars().count())

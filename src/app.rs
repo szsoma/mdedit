@@ -194,6 +194,8 @@ struct Parked {
     follow: bool,
     baseline: Option<String>,
     recovery_written: Option<String>,
+    edit_groups: Vec<EditGroup>,
+    edit_redos: Vec<EditGroup>,
 }
 
 impl Parked {
@@ -217,9 +219,9 @@ pub(crate) struct App {
     scroll_queue: VecDeque<PreviewScroll>,
     last_poll: Option<Instant>,
     last_query: String,
-    /// Undo group for the most recent v3 command, and its pending redo.
-    edit_group: Option<EditGroup>,
-    edit_redo: Option<EditGroup>,
+    /// Undo history stack for v3 commands, and its pending redo stack.
+    edit_groups: Vec<EditGroup>,
+    edit_redos: Vec<EditGroup>,
     wrap: WrapMode,
     pub(crate) config: Config,
     stream: Option<StdinStream>,
@@ -245,6 +247,8 @@ fn ctrl_char(key: &KeyEvent, c: char) -> bool {
 
 fn ctrl_letter(key: &KeyEvent, c: char) -> bool {
     key.modifiers.contains(KeyModifiers::CONTROL)
+        && !key.modifiers.contains(KeyModifiers::ALT)
+        && !key.modifiers.contains(KeyModifiers::SUPER)
         && matches!(key.code, KeyCode::Char(x) if x.eq_ignore_ascii_case(&c))
 }
 
@@ -329,8 +333,8 @@ impl App {
             scroll_queue: VecDeque::new(),
             last_poll: None,
             last_query: String::new(),
-            edit_group: None,
-            edit_redo: None,
+            edit_groups: Vec::new(),
+            edit_redos: Vec::new(),
             wrap: WrapMode::WordOrGlyph,
             config: Config::default(),
             stream: None,
@@ -424,6 +428,8 @@ impl App {
     /// `--recover N` for an untitled draft: start dirty with its text.
     pub(crate) fn restore_draft(&mut self, source: &str) {
         self.editor = build_editor(source, self.wrap);
+        self.edit_groups.clear();
+        self.edit_redos.clear();
         self.set_status("Restored an unsaved draft — save to keep it", false);
     }
 
@@ -449,6 +455,8 @@ impl App {
         std::mem::swap(&mut self.follow, &mut p.follow);
         std::mem::swap(&mut self.baseline, &mut p.baseline);
         std::mem::swap(&mut self.recovery_written, &mut p.recovery_written);
+        std::mem::swap(&mut self.edit_groups, &mut p.edit_groups);
+        std::mem::swap(&mut self.edit_redos, &mut p.edit_redos);
         self.change_cache.replace(None);
         self.change_index = None;
         self.scroll_queue.clear();
@@ -475,6 +483,8 @@ impl App {
             follow,
             baseline: None,
             recovery_written: None,
+            edit_groups: Vec::new(),
+            edit_redos: Vec::new(),
         });
     }
 
@@ -574,6 +584,8 @@ impl App {
         self.stream_text.push_str(&text);
         // Read-only: rebuilding loses no undo history.
         self.editor = build_editor(&self.stream_text.replace("\r\n", "\n"), self.wrap);
+        self.edit_groups.clear();
+        self.edit_redos.clear();
     }
 
     pub(crate) fn apply_config(&mut self, config: Config, warning: Option<String>) {
@@ -698,7 +710,9 @@ impl App {
             Some(Prompt::Files(p)) => p.filter.insert(&text.replace('\n', " ")),
             Some(_) => {}
             None if editable => {
+                let before = self.source();
                 self.editor.insert_str(text);
+                self.record_group(before);
             }
             None => {}
         }
@@ -864,6 +878,7 @@ impl App {
             return;
         }
         let was_clean = !self.is_dirty();
+        let before = self.source();
         let (row, col) = (self.editor.cursor().0, self.editor.cursor().1);
         self.editor.cancel_selection();
         self.editor
@@ -873,6 +888,7 @@ impl App {
             .insert_char(if task.checked { ' ' } else { 'x' });
         self.editor
             .move_cursor(CursorMove::Jump(to_u16(row), to_u16(col)));
+        self.record_group(before);
         if was_clean && self.document.path().is_some() {
             self.save(SavePurpose::Save);
         }
@@ -971,8 +987,10 @@ impl App {
             self.set_status("Nothing selected — Ctrl+Q quits", false);
             return;
         }
+        let before = self.source();
         if cut {
             self.editor.cut();
+            self.record_group(before);
         } else {
             self.editor.copy();
             self.editor.cancel_selection();
@@ -1001,9 +1019,10 @@ impl App {
         let sup = key.modifiers.contains(KeyModifiers::SUPER);
         if key.code == KeyCode::Enter && key.modifiers.is_empty() {
             self.markdown_enter();
+            self.record_group(before);
             return;
         }
-        let grouped = match key.code {
+        match key.code {
             KeyCode::Char('u') if ctrl && !alt => {
                 self.delete_to_line_start();
                 true
@@ -1061,9 +1080,7 @@ impl App {
                 false
             }
         };
-        if grouped {
-            self.record_group(before);
-        }
+        self.record_group(before);
     }
 
     fn delete_to_line_start(&mut self) {
@@ -1187,7 +1204,7 @@ impl App {
                         (FindField::Case, _) => FindField::Replacement,
                         (FindField::Replacement, _) => FindField::Query,
                     };
-                } else if key.code == KeyCode::Char(' ') && focus == FindField::Case {
+                } else if key.code == KeyCode::Char(' ') && key.modifiers.is_empty() && focus == FindField::Case {
                     case_sensitive = !case_sensitive;
                     self.set_highlight(&query.text, case_sensitive);
                 } else if key.code == KeyCode::Enter || ctrl_letter(&key, 'f') {
@@ -1289,6 +1306,8 @@ impl App {
                 if let Some((file, source)) = self.pending_recovery.take() {
                     if choice == "Restore" {
                         self.editor = build_editor(&source, self.wrap);
+                        self.edit_groups.clear();
+                        self.edit_redos.clear();
                         self.set_status("Restored unsaved edits — save to keep them", false);
                     }
                     let _ = std::fs::remove_file(file);
@@ -1363,43 +1382,47 @@ impl App {
     fn record_group(&mut self, before: String) {
         let after = self.source();
         if after != before {
-            self.edit_group = Some(EditGroup { before, after });
-            self.edit_redo = None;
+            self.edit_groups.push(EditGroup { before, after });
+            self.edit_redos.clear();
         }
     }
 
     fn undo_edit(&mut self) {
-        match self.edit_group.take() {
-            Some(g) if g.after == self.source() => {
+        if let Some(g) = self.edit_groups.last() {
+            if g.after == self.source() {
+                let g = self.edit_groups.pop().unwrap();
                 for _ in 0..16 {
                     if self.source() == g.before || !self.editor.undo() {
                         break;
                     }
                 }
-                self.edit_redo = Some(g);
-            }
-            _ => {
-                self.edit_redo = None;
-                self.editor.undo();
+                self.edit_redos.push(g);
+                return;
+            } else {
+                self.edit_groups.pop();
             }
         }
+        self.edit_redos.clear();
+        self.editor.undo();
     }
 
     fn redo_edit(&mut self) {
-        match self.edit_redo.take() {
-            Some(g) if g.before == self.source() => {
+        if let Some(g) = self.edit_redos.last() {
+            if g.before == self.source() {
+                let g = self.edit_redos.pop().unwrap();
                 for _ in 0..16 {
                     if self.source() == g.after || !self.editor.redo() {
                         break;
                     }
                 }
-                self.edit_group = Some(g);
-            }
-            _ => {
-                self.edit_group = None;
-                self.editor.redo();
+                self.edit_groups.push(g);
+                return;
+            } else {
+                self.edit_redos.pop();
             }
         }
+        self.edit_groups.clear();
+        self.editor.redo();
     }
 
     fn open_find(&mut self) {
@@ -1466,7 +1489,7 @@ impl App {
         self.editor
             .move_cursor(CursorMove::Jump(to_u16(p.row), to_u16(p.col)));
         self.set_highlight(query, case_sensitive);
-        self.set_status(format!("Replaced {n} matches"), false);
+        self.set_status(format!("Replaced {n} match{}", if n == 1 { "" } else { "es" }), false);
     }
 
     // ----- saving -----
@@ -1557,6 +1580,8 @@ impl App {
         let (row, col) = (self.editor.cursor().0, self.editor.cursor().1);
         // A fresh widget has no undo history, so stale content can't be restored by Ctrl+Z.
         self.editor = build_editor(self.document.saved_source(), self.wrap);
+        self.edit_groups.clear();
+        self.edit_redos.clear();
         let row = row.min(self.editor.lines().len().saturating_sub(1));
         self.editor
             .move_cursor(CursorMove::Jump(to_u16(row), to_u16(col)));
@@ -2438,7 +2463,7 @@ mod tests {
             KeyModifiers::CONTROL | KeyModifiers::SHIFT,
         ));
         assert_eq!(t.app.source(), "fox dog fox");
-        assert_eq!(t.status(), "Replaced 1 matches");
+        assert_eq!(t.status(), "Replaced 1 match");
         t.send(ctrl('z'));
         assert_eq!(t.app.source(), "fox dog cat");
         t.send(k(KeyCode::Esc));
@@ -2513,6 +2538,45 @@ mod tests {
                 KeyModifiers::CONTROL | KeyModifiers::SHIFT,
             ));
         assert_eq!(t.app.source(), "é");
+        Ok(())
+    }
+
+    #[test]
+    fn consecutive_replacements_undo_one_at_a_time() -> R {
+        let (_g, root) = fixture()?;
+        let mut t = T::new(&root, None, false);
+        t.paste("cat dog cat");
+        t.send(ctrl('f')).typed("cat");
+        t.send(k(KeyCode::Tab)).typed("fox").send(ctrl('r'));
+        assert_eq!(t.app.source(), "fox dog cat");
+        t.send(ctrl('r'));
+        assert_eq!(t.app.source(), "fox dog fox");
+        t.send(ctrl('z'));
+        assert_eq!(t.app.source(), "fox dog cat", "first Ctrl+Z undoes the second replace");
+        t.send(ctrl('z'));
+        assert_eq!(t.app.source(), "cat dog cat", "second Ctrl+Z undoes the first replace");
+        t.send(ctrl('y'));
+        assert_eq!(t.app.source(), "fox dog cat");
+        t.send(ctrl('y'));
+        assert_eq!(t.app.source(), "fox dog fox");
+        t.send(k(KeyCode::Esc));
+        Ok(())
+    }
+
+    #[test]
+    fn typing_between_replacement_and_undo_is_one_step() -> R {
+        let (_g, root) = fixture()?;
+        let mut t = T::new(&root, None, false);
+        t.paste("cat dog cat");
+        t.send(ctrl('f')).typed("cat");
+        t.send(k(KeyCode::Tab)).typed("fox").send(ctrl('r'));
+        assert_eq!(t.app.source(), "fox dog cat");
+        t.typed("!");
+        assert_eq!(t.app.source(), "fox dog cat!");
+        t.send(ctrl('z'));
+        assert_eq!(t.app.source(), "fox dog cat", "first undo removes the typed '!'");
+        t.send(ctrl('z'));
+        assert_eq!(t.app.source(), "cat dog cat", "second undo restores the original");
         Ok(())
     }
 }
