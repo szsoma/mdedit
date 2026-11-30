@@ -551,12 +551,16 @@ Replace `Prompt::Find { field: LineField }` (line 163) with:
 Add these fields to `App` (after `last_query: String,`):
 
 ```rust
-    /// Undo group for the most recent v3 command, and its pending redo.
-    edit_group: Option<EditGroup>,
-    edit_redo: Option<EditGroup>,
+    /// Per-edit undo stack: every user-visible edit (v3 command, fast-edit key,
+    /// typing, paste, Enter, cut, task toggle) pushes one entry. `Vec` so
+    /// consecutive edits survive (the previous single `Option` only kept the
+    /// most recent edit and tore the document on multi-edit undo).
+    edit_groups: Vec<EditGroup>,
+    /// Per-edit redo stack, parallel to `edit_groups`.
+    edit_redos: Vec<EditGroup>,
 ```
 
-Define `EditGroup` just above `impl App`:
+Define `EditGroup` just above `struct Parked` (it is needed by both `Parked` and `App`):
 
 ```rust
 struct EditGroup {
@@ -565,7 +569,9 @@ struct EditGroup {
 }
 ```
 
-Initialize both fields as `None` in `App::new`. The `pending_prefix` field and `Ctrl+D` routing arrive in Task 3.
+Initialize both as `Vec::new()` in `App::new`. `Parked` (in `src/app.rs`) also gains `edit_groups: Vec<EditGroup>` and `edit_redos: Vec<EditGroup>` fields (empty for freshly added buffers); `swap_active` swaps them alongside the editor so undo history follows the buffer. The `pending_prefix` field and `Ctrl+D` routing arrive in Task 3.
+
+Clear `edit_groups`/`edit_redos` whenever the editor is rebuilt (see Step 6 `reload_from_disk`, `restore_draft`, recovery Restore and `pump_stdin`).
 
 - [ ] **Step 6: Add `apply_edit`, undo grouping and find/replace commands to `src/app.rs`** (place near `find`, around line 1180). **Delete** the existing `fn find` wrapper — Step 9 rewires the prompt to `find_with`, so it has no remaining callers — and add:
 
@@ -629,46 +635,59 @@ Initialize both fields as `None` in `App::new`. The `pending_prefix` field and `
         self.record_group(before);
     }
 
-    /// Record one user-visible edit as a single undo step. The widget may have
-    /// pushed several history entries (delete + insert); undo/redo therefore walk
-    /// them until the source matches the snapshot, with a safe iteration cap.
+    /// Record one user-visible edit. `Vec` stacks so consecutive edits (and the
+    /// per-primitive history entries a single edit may push) are each one undo
+    /// step; `clear()` on the redo stack implements the standard "new edit
+    /// invalidates redo" rule. No-op edits (source unchanged) push nothing.
     fn record_group(&mut self, before: String) {
         let after = self.source();
         if after != before {
-            self.edit_group = Some(EditGroup { before, after });
-            self.edit_redo = None;
+            self.edit_groups.push(EditGroup { before, after });
+            self.edit_redos.clear();
         }
     }
 
+    /// One user-visible undo step: pop the most recent edit and walk the widget's
+    /// history back to its `before` source. A stale top (source no longer matches
+    /// `after`, e.g. after an ungrouped edit) degrades to a single raw undo.
     fn undo_edit(&mut self) {
-        match self.edit_group.take() {
+        let g = self.edit_groups.pop();
+        match g {
             Some(g) if g.after == self.source() => {
                 for _ in 0..16 {
                     if self.source() == g.before || !self.editor.undo() {
                         break;
                     }
                 }
-                self.edit_redo = Some(g);
+                self.edit_redos.push(g);
             }
-            _ => {
-                self.edit_redo = None;
+            Some(g) => {
+                self.edit_groups.push(g);
+                self.editor.undo();
+            }
+            None => {
                 self.editor.undo();
             }
         }
     }
 
+    /// One user-visible redo step, symmetric to `undo_edit`.
     fn redo_edit(&mut self) {
-        match self.edit_redo.take() {
+        let g = self.edit_redos.pop();
+        match g {
             Some(g) if g.before == self.source() => {
                 for _ in 0..16 {
                     if self.source() == g.after || !self.editor.redo() {
                         break;
                     }
                 }
-                self.edit_group = Some(g);
+                self.edit_groups.push(g);
             }
-            _ => {
-                self.edit_group = None;
+            Some(g) => {
+                self.edit_redos.push(g);
+                self.editor.redo();
+            }
+            None => {
                 self.editor.redo();
             }
         }
@@ -763,69 +782,54 @@ Replace `handle_source_key` (the Task 1 version) with this grouped version, so e
         let sup = key.modifiers.contains(KeyModifiers::SUPER);
         if key.code == KeyCode::Enter && key.modifiers.is_empty() {
             self.markdown_enter();
+            self.record_group(before);
             return;
         }
-        let grouped = match key.code {
+        match key.code {
             KeyCode::Char('u') if ctrl && !alt => {
                 self.delete_to_line_start();
-                true
             }
             KeyCode::Backspace if sup => {
                 self.delete_to_line_start();
-                true
             }
             KeyCode::Char('k') if ctrl && !alt => {
                 self.editor.delete_line_by_end();
-                true
             }
             KeyCode::Delete if sup => {
                 self.editor.delete_line_by_end();
-                true
             }
             KeyCode::Char('w') if ctrl && !alt => {
                 self.editor.delete_word();
-                true
             }
             KeyCode::Backspace if alt || ctrl => {
                 self.editor.delete_word();
-                true
             }
             KeyCode::Delete if alt || ctrl => {
                 self.editor.delete_next_word();
-                true
             }
             KeyCode::Left if sup => {
                 self.editor.move_cursor(CursorMove::Head);
-                true
             }
             KeyCode::Right if sup => {
                 self.editor.move_cursor(CursorMove::End);
-                true
             }
             KeyCode::Up if sup => {
                 self.editor.move_cursor(CursorMove::Top);
-                true
             }
             KeyCode::Down if sup => {
                 self.editor.move_cursor(CursorMove::Bottom);
-                true
             }
             KeyCode::Up if alt || ctrl => {
                 self.move_line(true);
-                true
             }
             KeyCode::Down if alt || ctrl => {
                 self.move_line(false);
-                true
             }
             _ => {
                 self.editor.input(key);
-                false
             }
-        };
-        if grouped {
-            self.record_group(before);
         }
+        self.record_group(before);
     }
 ```
 
@@ -837,6 +841,18 @@ In `handle_viewer_key` add, before the scroll fallback:
         } else if ctrl_char(&key, 'f') {
             self.open_find();
 ```
+
+- [ ] **Step 7b: Instrument the remaining mutation sites in `src/app.rs`.** (These keep the undo stack honest so consecutive edits do not tear the document.)
+  - In `copy_selection`, capture `let before = self.source();` at the top; when `cut`, call `self.editor.cut()` then `self.record_group(before)` (copy is a no-op for source, so `record_group` does nothing there).
+  - In `toggle_task`, capture `before` before the edit and call `self.record_group(before)` after restoring the cursor and before the optional save.
+  - In `reload_from_disk`, `restore_draft`, the `ConfirmKind::Recover` Restore branch, and `pump_stdin`, clear `edit_groups` and `edit_redos` right after `self.editor = build_editor(...)` (the editor's history is reset, so the stacks must be too).
+  - In `swap_active`, swap `edit_groups` and `edit_redos` alongside the editor, so undo history follows the buffer. `Parked` gains `edit_groups: Vec<EditGroup>` and `edit_redos: Vec<EditGroup>` fields (empty for freshly added buffers); `add_buffer` initializes them.
+
+- [ ] **Step 7c: Minor correctness fixes in `src/app.rs` and `src/editing.rs`.**
+  - `replace_all` status: `self.set_status(format!("Replaced {} match{}", n, if n == 1 { "" } else { "es" }), false);`.
+  - `ctrl_letter`: require `!key.modifiers.contains(KeyModifiers::ALT) && !key.modifiers.contains(KeyModifiers::SUPER)`.
+  - Space-on-Case branch: `key.code == KeyCode::Char(' ') && key.modifiers.is_empty() && focus == FindField::Case`.
+  - `from_offset` in `src/editing.rs`: clamp `off` to the nearest char boundary at or below `off` before slicing.
 
 - [ ] **Step 8: Replace `handle_paste`'s Find arm in `src/app.rs`**
 
@@ -857,7 +873,9 @@ In `handle_viewer_key` add, before the scroll fallback:
             Some(Prompt::Files(p)) => p.filter.insert(&text.replace('\n', " ")),
             Some(_) => {}
             None if editable => {
+                let before = self.source();
                 self.editor.insert_str(text);
+                self.record_group(before);
             }
             None => {}
         }
@@ -1110,6 +1128,45 @@ Keys: Ctrl+S save, F2/Ctrl+O save as, F3/Ctrl+P layout, F6/Ctrl+T focus,
         assert_eq!(t.app.source(), "é");
         Ok(())
     }
+
+    #[test]
+    fn consecutive_replacements_undo_one_at_a_time() -> R {
+        let (_g, root) = fixture()?;
+        let mut t = T::new(&root, None, false);
+        t.paste("cat dog cat");
+        t.send(ctrl('f')).typed("cat");
+        t.send(k(KeyCode::Tab)).typed("fox").send(ctrl('r'));
+        assert_eq!(t.app.source(), "fox dog cat");
+        t.send(ctrl('r'));
+        assert_eq!(t.app.source(), "fox dog fox");
+        t.send(ctrl('z'));
+        assert_eq!(t.app.source(), "fox dog cat", "first Ctrl+Z undoes the second replace");
+        t.send(ctrl('z'));
+        assert_eq!(t.app.source(), "cat dog cat", "second Ctrl+Z undoes the first replace");
+        t.send(ctrl('y'));
+        assert_eq!(t.app.source(), "fox dog cat");
+        t.send(ctrl('y'));
+        assert_eq!(t.app.source(), "fox dog fox");
+        t.send(k(KeyCode::Esc));
+        Ok(())
+    }
+
+    #[test]
+    fn typing_between_replacement_and_undo_is_one_step() -> R {
+        let (_g, root) = fixture()?;
+        let mut t = T::new(&root, None, false);
+        t.paste("cat dog cat");
+        t.send(ctrl('f')).typed("cat");
+        t.send(k(KeyCode::Tab)).typed("fox").send(ctrl('r'));
+        assert_eq!(t.app.source(), "fox dog cat");
+        t.send(k(KeyCode::Esc)).send(k(KeyCode::End)).typed("!");
+        assert_eq!(t.app.source(), "fox dog cat!");
+        t.send(ctrl('z'));
+        assert_eq!(t.app.source(), "fox dog cat", "first undo removes the typed '!'");
+        t.send(ctrl('z'));
+        assert_eq!(t.app.source(), "cat dog cat", "second undo restores the original");
+        Ok(())
+    }
 ```
 
 - [ ] **Step 13: Write the failing UI rendering test** — append to `src/ui.rs` `mod tests`:
@@ -1132,7 +1189,7 @@ Keys: Ctrl+S save, F2/Ctrl+O save as, F3/Ctrl+P layout, F6/Ctrl+T focus,
 - [ ] **Step 14: Run all tests and clippy**
 
 Run: `rtk cargo test && rtk cargo clippy --all-targets -- -D warnings`
-Expected: all tests pass, including the existing `find_moves_cursor` (the `Ctrl+F`/`Ctrl+U`/`Esc` prompt path is unchanged). Fix any compile error before continuing.
+Expected: 75 tests pass (64 baseline + 4 editing foundation + 6 app + 1 ui), including the existing `find_moves_cursor` (the `Ctrl+F`/`Ctrl+U`/`Esc` prompt path is unchanged). Fix any compile error before continuing.
 
 - [ ] **Step 15: Commit**
 
