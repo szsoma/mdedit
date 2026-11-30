@@ -1193,6 +1193,10 @@ impl App {
                 } else if key.code == KeyCode::Enter || ctrl_letter(&key, 'f') {
                     let back = key.modifiers.contains(KeyModifiers::SHIFT);
                     self.find_with(&query.text, case_sensitive, back);
+                } else if ctrl_char(&key, 'z') {
+                    self.undo_edit();
+                } else if ctrl_char(&key, 'y') {
+                    self.redo_edit();
                 } else if ctrl_letter(&key, 'r') {
                     if self.read_only {
                         self.set_status("Read-only — open without --view to edit", true);
@@ -1201,12 +1205,6 @@ impl App {
                     } else {
                         self.replace_current(&query.text, &replacement.text, case_sensitive);
                     }
-                } else if ctrl_letter(&key, 'z') {
-                    // `handle_key` sends every key here while a prompt is open, so
-                    // undo/redo must be reachable from the prompt too (V3-02 tests).
-                    self.undo_edit();
-                } else if ctrl_letter(&key, 'y') {
-                    self.redo_edit();
                 } else {
                     match focus {
                         FindField::Query => {
@@ -1298,13 +1296,6 @@ impl App {
             }
             _ => {}
         }
-    }
-
-    // Case-insensitive `find` wrapper kept from the v3 plan. Step 9 rewires the
-    // Find prompt to `find_with` (for case control), so no in-tree caller remains.
-    #[allow(dead_code)]
-    fn find(&mut self, query: &str, back: bool) {
-        self.find_with(query, false, back);
     }
 
     fn set_highlight(&mut self, query: &str, case_sensitive: bool) {
@@ -1464,7 +1455,14 @@ impl App {
         };
         self.apply_edit(edit);
         let new_source = self.source();
-        let p = editing::from_offset(&new_source, off.min(new_source.len()));
+        // `off` was measured in the old source; clamp it to a UTF-8 char boundary in
+        // the new one before converting back to a char position. Without this, a
+        // shrinking replacement on multibyte text can slice mid-character and panic.
+        let mut cursor_off = off.min(new_source.len());
+        while cursor_off > 0 && !new_source.is_char_boundary(cursor_off) {
+            cursor_off -= 1;
+        }
+        let p = editing::from_offset(&new_source, cursor_off);
         self.editor
             .move_cursor(CursorMove::Jump(to_u16(p.row), to_u16(p.col)));
         self.set_highlight(query, case_sensitive);
@@ -2494,6 +2492,27 @@ mod tests {
         assert_eq!(t.app.source(), "alpha\nbeta", "one undo step");
         t.send(ctrl('y'));
         assert_eq!(t.app.source(), "beta\nalpha");
+        Ok(())
+    }
+
+    #[test]
+    fn replace_all_handles_multibyte_text() -> R {
+        let (_g, root) = fixture()?;
+        let mut t = T::new(&root, None, false);
+        // Cursor at char col 1 of "Xé" is byte offset 1. After replacing `X`
+        // with an empty replacement the new source is "é" (2 bytes), so
+        // restoring the cursor must clamp to a UTF-8 char boundary, not slice
+        // mid-character.
+        t.paste("Xé")
+            .send(k(KeyCode::Left))
+            .send(ctrl('f'))
+            .typed("X")
+            .send(k(KeyCode::Tab))
+            .send(key(
+                KeyCode::Char('R'),
+                KeyModifiers::CONTROL | KeyModifiers::SHIFT,
+            ));
+        assert_eq!(t.app.source(), "é");
         Ok(())
     }
 }

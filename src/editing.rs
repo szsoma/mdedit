@@ -109,7 +109,7 @@ pub(crate) fn replace_all_edit(
 }
 
 /// The word containing `cursor`, in char positions, or `None` on whitespace/punctuation.
-/// Reserved for the inline-formatting command in a later task; currently exercised by tests.
+/// Task 3 (inline formatting) will use this; exercised only by tests until then.
 #[allow(dead_code)]
 pub(crate) fn word_at(lines: &[String], cursor: Position) -> Option<Selection> {
     let line = lines.get(cursor.row)?;
