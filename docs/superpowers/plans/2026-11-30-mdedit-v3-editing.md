@@ -128,7 +128,7 @@ Expected: 63 tests pass (the uncommitted `fast_edit_keys` test is among them).
     /// Swap the current line with its neighbour, keeping the cursor on the moved line.
     /// One replacement over both rows preserves empty lines and trailing newlines.
     fn move_line(&mut self, up: bool) {
-        let (row, col) = self.editor.cursor();
+        let (row, col) = (self.editor.cursor().0, self.editor.cursor().1);
         let lines = self.editor.lines();
         // A trailing empty line represents a final newline in the editable text;
         // it is not a real line to swap with.
@@ -690,7 +690,7 @@ Initialize both fields as `None` in `App::new`. The `pending_prefix` field and `
     fn replace_current(&mut self, query: &str, replacement: &str, case_sensitive: bool) {
         let source = self.source();
         let matches = editing::find_matches(&source, query, case_sensitive);
-        let (row, col) = self.editor.cursor();
+        let (row, col) = (self.editor.cursor().0, self.editor.cursor().1);
         let cur = editing::Position::new(row, col);
         let Some(m) = matches
             .iter()
@@ -720,7 +720,7 @@ Initialize both fields as `None` in `App::new`. The `pending_prefix` field and `
         let source = self.source();
         let n = editing::find_matches(&source, query, case_sensitive).len();
         let lines: Vec<String> = self.editor.lines().to_vec();
-        let (row, col) = self.editor.cursor();
+        let (row, col) = (self.editor.cursor().0, self.editor.cursor().1);
         let off = editing::to_offset(&lines, editing::Position::new(row, col));
         let Some(edit) = editing::replace_all_edit(&source, query, replacement, case_sensitive)
         else {
@@ -1434,7 +1434,7 @@ Then add the router and the two command helpers:
                 start: editing::Position::new(r1, c1),
                 end: editing::Position::new(r2, c2),
             });
-        let (row, col) = self.editor.cursor();
+        let (row, col) = (self.editor.cursor().0, self.editor.cursor().1);
         let Some(edit) = editing::format_edit(
             self.editor.lines(),
             selection,
@@ -1452,7 +1452,7 @@ Then add the router and the two command helpers:
             self.set_status("Read-only — open without --view to edit", true);
             return;
         }
-        let (row, _) = self.editor.cursor();
+        let row = self.editor.cursor().0;
         let Some(edit) = editing::heading_edit(self.editor.lines(), row, promote) else {
             self.set_status("Nothing to change", false);
             return;
