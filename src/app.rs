@@ -971,32 +971,28 @@ impl App {
             return;
         }
         match key.code {
-            // Canonical Ctrl+U and Ctrl+K; verified Cmd aliases are optional extras.
+            // Canonical Ctrl+U and Ctrl+K; secondary Cmd aliases pending manual verification.
             KeyCode::Char('u') if ctrl && !alt => self.delete_to_line_start(),
             KeyCode::Backspace if sup => self.delete_to_line_start(),
             KeyCode::Char('k') if ctrl && !alt => {
-                self.editor.cancel_selection();
                 self.editor.delete_line_by_end();
             }
             KeyCode::Delete if sup => {
-                self.editor.cancel_selection();
                 self.editor.delete_line_by_end();
             }
-            // Ctrl+W (and the verified Option/Cmd+Backspace aliases): previous word.
+            // Ctrl+W (and optional Opt/Cmd+Backspace aliases): previous word.
             KeyCode::Char('w') if ctrl && !alt => {
-                self.editor.cancel_selection();
                 self.editor.delete_word();
             }
             KeyCode::Backspace if alt || ctrl => {
-                self.editor.cancel_selection();
                 self.editor.delete_word();
             }
-            // Ctrl+Delete (and the verified Option+Delete alias): next word.
+            // Ctrl+Delete (and optional Opt+Delete alias): next word.
             KeyCode::Delete if alt || ctrl => {
-                self.editor.cancel_selection();
                 self.editor.delete_next_word();
             }
-            // Verified Cmd+arrow aliases; Ctrl+arrows and Ctrl+A/E are the canonical jumps.
+            // Optional Cmd+arrow aliases, pending manual verification; Ctrl+arrows and
+            // Ctrl+A/E are the canonical jumps.
             KeyCode::Left if sup => self.editor.move_cursor(CursorMove::Head),
             KeyCode::Right if sup => self.editor.move_cursor(CursorMove::End),
             KeyCode::Up if sup => self.editor.move_cursor(CursorMove::Top),
@@ -1010,27 +1006,38 @@ impl App {
     }
 
     fn delete_to_line_start(&mut self) {
-        self.editor.cancel_selection();
         self.editor.delete_line_by_head();
     }
 
     /// Swap the current line with its neighbour, keeping the cursor on the moved line.
+    /// One replacement over both rows preserves empty lines and trailing newlines.
     fn move_line(&mut self, up: bool) {
         let (row, col) = (self.editor.cursor().0, self.editor.cursor().1);
-        let last = self.editor.lines().len() - 1;
-        if (up && row == 0) || (!up && row == last) {
+        let lines = self.editor.lines();
+        // A trailing empty line represents a final newline in the editable text;
+        // it is not a real line to swap with.
+        let real = if lines.len() > 1 && lines.last().is_some_and(String::is_empty) {
+            lines.len() - 1
+        } else {
+            lines.len()
+        };
+        if row >= real || (up && row == 0) || (!up && row + 1 >= real) {
             return;
         }
+        let upper = if up { row - 1 } else { row };
+        let lower = upper + 1;
+        let lower_cols = to_u16(lines[lower].chars().count());
+        let first = lines[upper].clone();
+        let second = lines[lower].clone();
+        let target = if up { upper } else { lower };
+
         self.editor.cancel_selection();
-        let (upper, target) = if up { (row - 1, row - 1) } else { (row, row + 1) };
-        // Pull the lower line out of the buffer, then reinsert it above the upper one.
-        let lower = self.editor.lines()[upper + 1].clone();
         self.editor
-            .move_cursor(CursorMove::Jump(to_u16(upper + 1), 0));
-        self.editor.delete_line_by_end();
-        self.editor.delete_char();
-        self.editor.move_cursor(CursorMove::Jump(to_u16(upper), 0));
-        self.editor.insert_str(format!("{lower}\n"));
+            .move_cursor(CursorMove::Jump(to_u16(upper), 0));
+        self.editor.start_selection();
+        self.editor
+            .move_cursor(CursorMove::Jump(to_u16(lower), lower_cols));
+        self.editor.insert_str(format!("{second}\n{first}"));
         self.editor
             .move_cursor(CursorMove::Jump(to_u16(target), to_u16(col)));
     }
@@ -1476,6 +1483,45 @@ mod tests {
             .send(k(KeyCode::Home))
             .send(key(KeyCode::Delete, KeyModifiers::CONTROL));
         assert_eq!(d.app.source(), " two");
+        Ok(())
+    }
+
+    #[test]
+    fn fast_edit_keys_preserve_blank_lines_and_selections() -> R {
+        let (_g, root) = fixture()?;
+        // A blank neighbour must survive a line move (no joined or dropped lines).
+        let mut blank = T::new(&root, None, false);
+        blank.paste("A\n\nC")
+            .send(k(KeyCode::Home))
+            .send(k(KeyCode::Up))
+            .send(k(KeyCode::Up))
+            .send(key(KeyCode::Down, KeyModifiers::CONTROL));
+        assert_eq!(blank.app.source(), "\nA\nC");
+
+        // The trailing empty line is not a swap target.
+        let mut tail = T::new(&root, None, false);
+        tail.paste("A\nB\n")
+            .send(k(KeyCode::Up))
+            .send(key(KeyCode::Down, KeyModifiers::CONTROL));
+        assert_eq!(tail.app.source(), "A\nB\n");
+
+        // Ctrl+K consumes a selection instead of discarding it.
+        let mut sel = T::new(&root, None, false);
+        sel.paste("one two").send(k(KeyCode::Home));
+        for _ in 0..3 {
+            sel.send(key(KeyCode::Right, KeyModifiers::SHIFT));
+        }
+        sel.send(ctrl('k'));
+        assert_eq!(sel.app.source(), " two");
+
+        // Ctrl+W consumes a selection too.
+        let mut sel2 = T::new(&root, None, false);
+        sel2.paste("one two").send(k(KeyCode::Home));
+        for _ in 0..7 {
+            sel2.send(key(KeyCode::Right, KeyModifiers::SHIFT));
+        }
+        sel2.send(ctrl('w'));
+        assert_eq!(sel2.app.source(), "");
         Ok(())
     }
 
