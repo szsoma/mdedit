@@ -779,6 +779,7 @@ impl App {
             Some(Prompt::Files(p)) => p.filter.insert(&text.replace('\n', " ")),
             Some(_) => {}
             None if editable => {
+                self.pending_prefix = false;
                 let before = self.source();
                 self.editor.insert_str(text);
                 self.record_group(before);
@@ -893,6 +894,9 @@ impl App {
 
     fn handle_editing_key(&mut self, key: KeyEvent) {
         self.pending_prefix = false;
+        if self.status.as_ref().is_some_and(|s| s.text == "Ctrl+D …") {
+            self.status = None;
+        }
         if key.code == KeyCode::Esc {
             return;
         }
@@ -990,6 +994,7 @@ impl App {
         } else if ctrl_char(key, 'd') {
             if source_focus {
                 self.pending_prefix = true;
+                self.set_status("Ctrl+D …", false);
             } else {
                 self.set_status("Focus the source to edit — F6 switches focus", false);
             }
@@ -3086,6 +3091,40 @@ mod tests {
         t.app.tick(t0 + Duration::from_secs(6));
         t.app.tick(t0 + Duration::from_secs(8));
         assert_eq!(fs::read_to_string(root.join("locked/n.md"))?, "ab");
+        Ok(())
+    }
+
+    #[test]
+    fn second_format_press_unwraps() -> R {
+        let (_g, root) = fixture()?;
+        let mut t = T::new(&root, None, false);
+        t.paste("hello world").send(k(KeyCode::Home));
+        for _ in 0..5 {
+            t.send(key(KeyCode::Right, KeyModifiers::SHIFT));
+        }
+        t.send(ctrl('d')).send(k(KeyCode::Char('b')));
+        assert_eq!(t.app.source(), "**hello** world");
+        t.send(ctrl('d')).send(k(KeyCode::Char('b')));
+        assert_eq!(t.app.source(), "hello world");
+
+        let mut t = T::new(&root, None, false);
+        t.paste("hello world");
+        t.send(ctrl('d')).send(k(KeyCode::Char('s')));
+        assert_eq!(t.app.source(), "hello ~~world~~");
+        t.send(ctrl('d')).send(k(KeyCode::Char('s')));
+        assert_eq!(t.app.source(), "hello world");
+        Ok(())
+    }
+
+    #[test]
+    fn prefix_shows_status_and_paste_cancels_it() -> R {
+        let (_g, root) = fixture()?;
+        let mut t = T::new(&root, None, false);
+        t.send(ctrl('d'));
+        assert_eq!(t.status(), "Ctrl+D …");
+        assert!(!t.app.status().unwrap().error);
+        t.paste("zz").typed("b");
+        assert_eq!(t.app.source(), "zzb");
         Ok(())
     }
 

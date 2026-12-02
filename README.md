@@ -30,7 +30,7 @@ mdedit opens Markdown files in your terminal, shows the rendered result next to 
 - **Several files and a file picker.** Open several files at once, or a whole folder with `mdedit DIR`. `Ctrl+B` opens a fuzzy picker of the `.md`, `.markdown` and `.mdx` files in the workspace. Open buffers come first, then the most recently modified files. `Ctrl+B` `Enter` flips between two files. Switching keeps unsaved edits, undo history and scroll position. On quit, mdedit asks about each file with unsaved edits. Type a name that doesn't exist and press Enter on `+ Create <name>` to start a new note; it's written on first save.
 - **Changes since last seen.** When a reload brings in new content, the header shows `Δ +A −R` against what you saw before. The Navigator's Changes tab lists each hunk, `]` and `[` jump between them, and `d` marks everything as seen.
 - **Outline and links.** `Ctrl+N` opens the Navigator on a fuzzy-filtered outline of the headings. `Enter` jumps there in both the source and the preview. With the cursor inside a link, `Ctrl+N` follows it instead. `#anchor` links jump to the heading, relative `.md` links open the file, and other links are copied to the clipboard.
-- **Task checkboxes.** The Navigator's Tasks tab lists every `- [ ]` item. `Space` ticks it. If you have no unsaved edits, the file saves at once, so an agent sees the tick straight away. The preview footer shows progress, such as `3/7 tasks`. In the editor, `Ctrl+D x` ticks the task on the cursor's line.
+- **Task checkboxes.** The Navigator's Tasks tab lists every `- [ ]` item. `Space` ticks it. If you have no unsaved edits, the file saves at once, so an agent sees the tick straight away. The preview footer shows progress, such as `3/7 tasks`. In the editor, `Ctrl+D x` ticks or unticks the task on the cursor's line.
 - **Streaming stdin viewer.** `cmd | mdedit --view -` renders Markdown as it arrives.
 - **Crash recovery.** mdedit writes unsaved edits to a private recovery folder every 2 seconds. After a crash, reopening the file offers to restore them, and `mdedit --recover` lists everything left behind.
 - **Scratch notes.** `mdedit -s` opens a private notes folder (`[scratch] notes_dir`, else `$XDG_DATA_HOME/mdedit/notes`, else `~/.local/share/mdedit/notes`) on your most recent note. Notes save by themselves a second after you stop typing, and before you switch notes or quit.
@@ -89,7 +89,7 @@ Paths can be absolute or relative to the current folder. The Save As prompt also
 | Editing prefix (source focus only; `Esc` cancels) | `Ctrl+D` |
 | Bold / italic / code / strikethrough / link | `Ctrl+D b` `i` `c` `s` `l` |
 | Heading promote / demote | `Ctrl+D h` / `Ctrl+D H` |
-| Tick the task on the cursor's line | `Ctrl+D x` |
+| Tick or untick the task on the cursor's line | `Ctrl+D x` |
 | Reload from disk | `Ctrl+L` |
 | Navigator (Outline), or follow the link under the cursor | `F5` · `Ctrl+N` |
 | File picker | `F4` · `Ctrl+B` |
