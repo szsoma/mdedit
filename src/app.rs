@@ -30,6 +30,7 @@ pub(crate) const SPLIT_MIN_COLUMNS: u16 = 100;
 const POLL_INTERVAL: Duration = Duration::from_millis(250);
 const STATUS_TTL: Duration = Duration::from_secs(4);
 const RECOVERY_INTERVAL: Duration = Duration::from_secs(2);
+const AUTOSAVE_DELAY: Duration = Duration::from_secs(1);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Layout {
@@ -239,6 +240,12 @@ pub(crate) struct App {
     recovery_written: Option<String>,
     last_recovery_write: Option<Instant>,
     pending_recovery: Option<(PathBuf, String)>,
+    /// Scratch sessions save by themselves (V4-05).
+    autosave: bool,
+    /// The source the last tick saw, and when it last changed.
+    autosave_seen: Option<(String, Instant)>,
+    /// The source the last autosave tried to write; not retried until it changes.
+    autosave_tried: Option<String>,
 }
 
 fn ctrl_char(key: &KeyEvent, c: char) -> bool {
@@ -348,6 +355,9 @@ impl App {
             recovery_written: None,
             last_recovery_write: None,
             pending_recovery: None,
+            autosave: false,
+            autosave_seen: None,
+            autosave_tried: None,
         }
     }
 
@@ -448,6 +458,59 @@ impl App {
         self.root = root;
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn enable_autosave(&mut self) {
+        self.autosave = !self.read_only;
+    }
+
+    pub(crate) fn autosave(&self) -> bool {
+        self.autosave
+    }
+
+    fn autosave_ready(&self) -> bool {
+        self.autosave
+            && self.prompt.is_none()
+            && self.disk_badge.is_none()
+            && self.document.path().is_some()
+            && self.is_dirty()
+    }
+
+    /// Save now, keeping the status that was showing when the save succeeds.
+    fn autosave_now(&mut self) {
+        self.autosave_tried = Some(self.source());
+        let status = self.status.take();
+        self.save(SavePurpose::Save);
+        if !self.is_dirty() {
+            self.status = status;
+        }
+    }
+
+    fn autosave_tick(&mut self, now: Instant) {
+        if !self.autosave_ready() {
+            self.autosave_seen = None;
+            return;
+        }
+        let source = self.source();
+        if self.autosave_tried.as_deref() == Some(source.as_str()) {
+            return;
+        }
+        match &self.autosave_seen {
+            Some((seen, at)) if *seen == source => {
+                if now.duration_since(*at) >= AUTOSAVE_DELAY {
+                    self.autosave_now();
+                }
+            }
+            _ => self.autosave_seen = Some((source, now)),
+        }
+    }
+
+    /// Before switching buffers or quitting.
+    fn flush_autosave(&mut self) {
+        if self.autosave_ready() {
+            self.autosave_now();
+        }
+    }
+
     fn swap_active(&mut self, p: &mut Parked) {
         std::mem::swap(&mut self.document, &mut p.document);
         std::mem::swap(&mut self.editor, &mut p.editor);
@@ -462,10 +525,13 @@ impl App {
         self.scroll_queue.clear();
         // Check the newly shown file on the next tick.
         self.last_poll = None;
+        self.autosave_seen = None;
+        self.autosave_tried = None;
     }
 
     /// Show parked buffer `i`; the previously active buffer becomes `parked[0]`.
     fn switch_to(&mut self, i: usize) {
+        self.flush_autosave();
         self.write_recovery(Instant::now(), true);
         let mut p = self.parked.remove(i);
         self.swap_active(&mut p);
@@ -527,6 +593,7 @@ impl App {
 
     /// Walk buffers with unsaved edits, asking Save / Discard / Cancel for each, then exit.
     fn begin_quit(&mut self) {
+        self.flush_autosave();
         if !self.is_dirty()
             && !self.read_only
             && let Some(i) = self.parked.iter().position(Parked::is_dirty)
@@ -1719,6 +1786,7 @@ impl App {
     pub(crate) fn tick(&mut self, now: Instant) {
         self.pump_stdin();
         self.write_recovery(now, false);
+        self.autosave_tick(now);
         if let Some(status) = &mut self.status {
             match status.shown_at {
                 None => status.shown_at = Some(now),
@@ -2716,6 +2784,61 @@ mod tests {
         v.app.set_root(root.clone());
         v.send(ctrl('b')).typed("zzz").send(k(KeyCode::Enter));
         assert!(matches!(v.app.prompt(), Some(Prompt::Files(_))), "--view never creates");
+        Ok(())
+    }
+
+    #[test]
+    fn autosave_saves_after_a_quiet_second() -> R {
+        let (_g, root) = fixture()?;
+        fs::write(root.join("n.md"), "")?;
+        let mut t = T::new(&root, Some("n.md"), false);
+        t.app.enable_autosave();
+        let t0 = Instant::now();
+        t.typed("hi");
+        t.app.tick(t0);
+        t.app.tick(t0 + Duration::from_millis(900));
+        assert_eq!(fs::read_to_string(root.join("n.md"))?, "", "not before a second");
+        t.app.tick(t0 + Duration::from_millis(1000));
+        assert_eq!(fs::read_to_string(root.join("n.md"))?, "hi");
+        assert!(!t.app.is_dirty());
+        assert!(t.app.status().is_none(), "autosave does not flash a status");
+
+        let mut normal = T::new(&root, Some("n.md"), false);
+        normal.typed("!");
+        normal.app.tick(t0);
+        normal.app.tick(t0 + Duration::from_secs(5));
+        assert!(normal.app.is_dirty(), "normal sessions never autosave");
+        Ok(())
+    }
+
+    #[test]
+    fn autosave_flushes_on_switch_and_quit_and_pauses_on_conflict() -> R {
+        let (_g, root) = fixture()?;
+        fs::write(root.join("a.md"), "a")?;
+        fs::write(root.join("b.md"), "b")?;
+        let mut t = T::new(&root, Some("a.md"), false);
+        t.app.set_root(root.clone());
+        t.app.enable_autosave();
+        t.send(k(KeyCode::End)).typed("1");
+        t.app.open_path(&root.join("b.md"))?;
+        assert_eq!(fs::read_to_string(root.join("a.md"))?, "a1", "saved before switching");
+        t.send(k(KeyCode::End)).typed("2").send(ctrl('q'));
+        assert_eq!(fs::read_to_string(root.join("b.md"))?, "b2", "saved before quitting");
+        assert!(t.app.should_exit(), "no quit prompt");
+
+        let mut c = T::new(&root, Some("a.md"), false);
+        c.app.enable_autosave();
+        c.typed("x");
+        fs::write(root.join("a.md"), "elsewhere")?;
+        let t0 = Instant::now();
+        c.app.tick(t0);
+        assert!(c.app.disk_badge().is_some());
+        c.app.tick(t0 + Duration::from_secs(2));
+        assert_eq!(
+            fs::read_to_string(root.join("a.md"))?,
+            "elsewhere",
+            "autosave never overwrites a file changed on disk"
+        );
         Ok(())
     }
 }

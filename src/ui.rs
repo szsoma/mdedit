@@ -558,8 +558,9 @@ fn draw_footer(frame: &mut Frame<'_>, area: Rect, app: &App, preview: &Preview, 
     } else if app.focus() == Focus::Source {
         let cursor = app.editor.cursor();
         let words = source.split_whitespace().count();
+        let scratch = if app.autosave() { " · Scratch · autosave" } else { "" };
         Line::from(format!(
-            " Ln {}, Col {} · {words} words",
+            " Ln {}, Col {} · {words} words{scratch}",
             cursor.0 + 1,
             cursor.1 + 1
         ))
@@ -1321,6 +1322,18 @@ mod tests {
         }
         let text = screen(t.draw());
         assert!(text.contains("+ Create idea.md"), "{text}");
+        Ok(())
+    }
+
+    #[test]
+    fn footer_shows_scratch_autosave() -> R {
+        let (_g, root) = fixture()?;
+        fs::write(root.join("a.md"), "two words\n")?;
+        let mut t = T::new(&root, Some("a.md"), false, None, 120, 10);
+        assert!(!screen(t.draw()).contains("autosave"));
+        t.app.enable_autosave();
+        let text = screen(t.draw());
+        assert!(text.contains("2 words · Scratch · autosave"), "{text}");
         Ok(())
     }
 }
