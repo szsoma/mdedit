@@ -25,7 +25,8 @@ mdedit opens Markdown files in your terminal, shows the rendered result next to 
   - In `--view`, `G` turns on follow mode, which keeps the view pinned to the end as the file grows.
 - **Mac-friendly keys.** Copy and cut go to the macOS clipboard, and multiline paste with `Cmd+V` works. Editing keys use plain `Ctrl` chords that need no terminal configuration; `Opt`/`Cmd` variants are optional accents where a terminal sends them.
 - **Markdown-aware Enter.** Pressing Enter continues lists, numbered items, task boxes and quotes. On an empty item, Enter removes the marker instead. `Tab` and `Shift+Tab` indent and outdent the line, or every selected line, by two spaces.
-- **Find.** Literal, case-insensitive search with next and previous.
+- **Find & replace.** A two-field prompt with next/previous, replace one or several, a match count and a case-sensitivity toggle. Every replacement is a single undo step.
+- **Inline formatting.** `Ctrl+D` then a letter toggles bold, italic, inline code, strikethrough or a link around the selection (or the word under the cursor), and promotes or demotes headings.
 - **Several files and a file picker.** Open several files at once, or a whole folder with `mdedit DIR`. `Ctrl+B` opens a fuzzy picker of the `.md`, `.markdown` and `.mdx` files in the workspace. Open buffers come first, then the most recently modified files. `Ctrl+B` `Enter` flips between two files. Switching keeps unsaved edits, undo history and scroll position. On quit, mdedit asks about each file with unsaved edits. Type a name that doesn't exist and press Enter on `+ Create <name>` to start a new note; it's written on first save.
 - **Changes since last seen.** When a reload brings in new content, the header shows `Δ +A −R` against what you saw before. The Navigator's Changes tab lists each hunk, `]` and `[` jump between them, and `d` marks everything as seen.
 - **Outline and links.** `Ctrl+N` opens the Navigator on a fuzzy-filtered outline of the headings. `Enter` jumps there in both the source and the preview. With the cursor inside a link, `Ctrl+N` follows it instead. `#anchor` links jump to the heading, relative `.md` links open the file, and other links are copied to the clipboard.
@@ -82,7 +83,12 @@ Paths can be absolute or relative to the current folder. The Save As prompt also
 | Move line up / down | `Ctrl+↑` / `Ctrl+↓` |
 | Indent / outdent line or selection | `Tab` / `Shift+Tab` |
 | Word / line jumps | `Ctrl+←` `Ctrl+→` · `Ctrl+A` / `Ctrl+E` |
-| Find (`Enter` next, `Shift+Enter` previous) | `Ctrl+F` |
+| Find & Replace | `Ctrl+F` |
+| Replace current / replace all | `Ctrl+R` / `Ctrl+Shift+R` |
+| Prompt: next / previous / switch field / case toggle | `Enter` / `Shift+Enter` · `Tab` · `Space` |
+| Editing prefix | `Ctrl+D` |
+| Bold / italic / code / strikethrough / link | `Ctrl+D b` `i` `c` `s` `l` |
+| Heading promote / demote | `Ctrl+D h` / `Ctrl+D H` |
 | Reload from disk | `Ctrl+L` |
 | Navigator (Outline), or follow the link under the cursor | `F5` · `Ctrl+N` |
 | File picker | `F4` · `Ctrl+B` |

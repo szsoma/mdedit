@@ -43,6 +43,8 @@ const HELP: &[(&str, &str)] = &[
     ("Ctrl+A / Ctrl+E · Ctrl+← →", "Line start/end · word jumps"),
     ("Ctrl+F", "Find & Replace (Tab switches field)"),
     ("Ctrl+R / Ctrl+Shift+R", "Replace current / replace all"),
+    ("Ctrl+D b i c s l", "Bold · italic · code · strikethrough · link"),
+    ("Ctrl+D h / Ctrl+D H", "Heading promote / demote"),
     (
         "F5 · Ctrl+N",
         "Navigator, or follow the link under the cursor",

@@ -223,6 +223,8 @@ pub(crate) struct App {
     /// Undo history stack for v3 commands, and its pending redo stack.
     edit_groups: Vec<EditGroup>,
     edit_redos: Vec<EditGroup>,
+    /// `Ctrl+D` was pressed; the next key is an editing command.
+    pending_prefix: bool,
     wrap: WrapMode,
     pub(crate) config: Config,
     stream: Option<StdinStream>,
@@ -342,6 +344,7 @@ impl App {
             last_query: String::new(),
             edit_groups: Vec::new(),
             edit_redos: Vec::new(),
+            pending_prefix: false,
             wrap: WrapMode::WordOrGlyph,
             config: Config::default(),
             stream: None,
@@ -786,9 +789,12 @@ impl App {
 
     fn handle_key(&mut self, key: KeyEvent, columns: u16, home: Option<&Path>) {
         if self.prompt.is_some() {
+            self.pending_prefix = false;
             self.handle_prompt_key(key, home);
         } else if self.read_only {
             self.handle_viewer_key(key);
+        } else if self.pending_prefix {
+            self.handle_editing_key(key);
         } else if !self.handle_shortcut(&key, columns) {
             match self.focus() {
                 Focus::Source => self.handle_source_key(key),
@@ -878,11 +884,84 @@ impl App {
             self.step_change(key.code == KeyCode::Char(']'));
         } else if ctrl_char(&key, 'f') {
             self.open_find();
-        } else if matches!(key.code, KeyCode::Tab | KeyCode::BackTab) {
+        } else if matches!(key.code, KeyCode::Tab | KeyCode::BackTab) || ctrl_char(&key, 'd') {
             self.set_status("Read-only — open without --view to edit", true);
         } else if let Some(intent) = Self::scroll_intent(&key, true) {
             self.queue_scroll(intent);
         }
+    }
+
+    fn handle_editing_key(&mut self, key: KeyEvent) {
+        self.pending_prefix = false;
+        if key.code == KeyCode::Esc {
+            return;
+        }
+        if key
+            .modifiers
+            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT | KeyModifiers::SUPER)
+        {
+            self.set_status("Unknown editing key — Ctrl+D b/i/c/s/l/h/H", true);
+            return;
+        }
+        let shift = key.modifiers.contains(KeyModifiers::SHIFT);
+        match key.code {
+            KeyCode::Char('b') if !shift => self.apply_format(editing::Format::Bold),
+            KeyCode::Char('i') if !shift => self.apply_format(editing::Format::Italic),
+            KeyCode::Char('c') if !shift => self.apply_format(editing::Format::Code),
+            KeyCode::Char('s') if !shift => self.apply_format(editing::Format::Strikethrough),
+            KeyCode::Char('l') if !shift => self.apply_format(editing::Format::Link),
+            KeyCode::Char('h') if !shift => self.apply_heading(true),
+            KeyCode::Char('H') => self.apply_heading(false),
+            KeyCode::Up => {
+                let before = self.source();
+                self.move_line(true);
+                self.record_group(before);
+            }
+            KeyCode::Down => {
+                let before = self.source();
+                self.move_line(false);
+                self.record_group(before);
+            }
+            _ => self.set_status("Unknown editing key — Ctrl+D b/i/c/s/l/h/H", true),
+        }
+    }
+
+    fn apply_format(&mut self, format: editing::Format) {
+        if self.read_only {
+            self.set_status("Read-only — open without --view to edit", true);
+            return;
+        }
+        let selection = self
+            .editor
+            .selection_range()
+            .map(|((r1, c1), (r2, c2))| editing::Selection {
+                start: editing::Position::new(r1, c1),
+                end: editing::Position::new(r2, c2),
+            });
+        let (row, col) = (self.editor.cursor().0, self.editor.cursor().1);
+        let Some(edit) = editing::format_edit(
+            self.editor.lines(),
+            selection,
+            editing::Position::new(row, col),
+            format,
+        ) else {
+            self.set_status("Nothing to format", false);
+            return;
+        };
+        self.apply_edit(edit);
+    }
+
+    fn apply_heading(&mut self, promote: bool) {
+        if self.read_only {
+            self.set_status("Read-only — open without --view to edit", true);
+            return;
+        }
+        let row = self.editor.cursor().0;
+        let Some(edit) = editing::heading_edit(self.editor.lines(), row, promote) else {
+            self.set_status("Nothing to change", false);
+            return;
+        };
+        self.apply_edit(edit);
     }
 
     /// App-level shortcuts. Returns true when the key was consumed.
@@ -907,6 +986,8 @@ impl App {
             self.navigate();
         } else if key.code == KeyCode::F(4) || ctrl_char(key, 'b') {
             self.open_files();
+        } else if ctrl_char(key, 'd') {
+            self.pending_prefix = true;
         } else if ctrl_char(key, 'g') || key.code == KeyCode::F(1) {
             self.prompt = Some(Prompt::Help);
         } else if ctrl_char(key, 'f') {
@@ -2956,6 +3037,63 @@ mod tests {
         t.app.tick(t0 + Duration::from_secs(6));
         t.app.tick(t0 + Duration::from_secs(8));
         assert_eq!(fs::read_to_string(root.join("locked/n.md"))?, "ab");
+        Ok(())
+    }
+
+    #[test]
+    fn formatting_prefix_wraps_and_undos() -> R {
+        let (_g, root) = fixture()?;
+        let mut t = T::new(&root, None, false);
+        t.paste("hello world").send(k(KeyCode::Home));
+        for _ in 0..5 {
+            t.send(key(KeyCode::Right, KeyModifiers::SHIFT));
+        }
+        t.send(ctrl('d')).send(k(KeyCode::Char('b')));
+        assert_eq!(t.app.source(), "**hello** world");
+        t.send(ctrl('z'));
+        assert_eq!(t.app.source(), "hello world", "one undo step");
+        t.send(ctrl('y'));
+        assert_eq!(t.app.source(), "**hello** world");
+        t.send(ctrl('d')).send(k(KeyCode::Esc));
+        assert_eq!(t.app.source(), "**hello** world", "Esc cancels a prefix");
+        t.send(ctrl('d')).send(k(KeyCode::Char('q')));
+        assert!(t.status().starts_with("Unknown editing key"));
+        Ok(())
+    }
+
+    #[test]
+    fn formatting_word_link_and_heading_commands() -> R {
+        let (_g, root) = fixture()?;
+        let mut t = T::new(&root, None, false);
+        t.paste("say hi").send(ctrl('d')).send(k(KeyCode::Char('i')));
+        assert_eq!(t.app.source(), "say *hi*");
+
+        let mut l = T::new(&root, None, false);
+        l.paste("Title").send(ctrl('d')).send(k(KeyCode::Char('l')));
+        assert_eq!(l.app.source(), "[Title]()");
+        assert_eq!(l.app.editor.cursor(), (0, 8), "cursor inside the parentheses");
+        l.send(ctrl('d')).send(k(KeyCode::Char('l')));
+        assert_eq!(l.app.source(), "Title", "Link unwraps");
+
+        let mut h = T::new(&root, None, false);
+        h.paste("Title")
+            .send(ctrl('d'))
+            .send(k(KeyCode::Char('h')));
+        assert_eq!(h.app.source(), "# Title");
+        h.send(ctrl('d'))
+            .send(key(KeyCode::Char('H'), KeyModifiers::SHIFT));
+        assert_eq!(h.app.source(), "Title");
+        Ok(())
+    }
+
+    #[test]
+    fn view_rejects_formatting_prefix() -> R {
+        let (_g, root) = fixture()?;
+        fs::write(root.join("v.md"), "text")?;
+        let mut v = T::new(&root, Some("v.md"), true);
+        v.send(ctrl('d'));
+        assert_eq!(v.status(), "Read-only — open without --view to edit");
+        assert_eq!(v.app.source(), "text");
         Ok(())
     }
 }

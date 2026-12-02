@@ -111,8 +111,6 @@ pub(crate) fn replace_all_edit(
 }
 
 /// The word containing `cursor`, in char positions, or `None` on whitespace/punctuation.
-/// Task 3 (inline formatting) will use this; exercised only by tests until then.
-#[allow(dead_code)]
 pub(crate) fn word_at(lines: &[String], cursor: Position) -> Option<Selection> {
     let line = lines.get(cursor.row)?;
     let chars: Vec<char> = line.chars().collect();
@@ -216,6 +214,155 @@ pub(crate) fn indent_edit(
             start: shift(s.start),
             end: shift(s.end),
         }),
+    })
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Format {
+    Bold,
+    Italic,
+    Code,
+    Strikethrough,
+    Link,
+}
+
+fn delimiters(format: Format) -> (&'static str, &'static str) {
+    match format {
+        Format::Bold => ("**", "**"),
+        Format::Italic => ("*", "*"),
+        Format::Code => ("`", "`"),
+        Format::Strikethrough => ("~~", "~~"),
+        Format::Link => ("[", "]()"),
+    }
+}
+
+/// Byte offsets of the `[label](dest)` spanning `off`, on `off`'s line.
+fn link_span(source: &str, off: usize) -> Option<(usize, usize)> {
+    let line_start = source[..off].rfind('\n').map_or(0, |i| i + 1);
+    let line_end = source[off..].find('\n').map_or(source.len(), |i| off + i);
+    let line = &source[line_start..line_end];
+    let rel = off.saturating_sub(line_start).min(line.len());
+    let open = line[..rel].rfind('[')?;
+    let close = line[open..].find("](").map(|i| open + i)?;
+    let paren = close + 2;
+    let end = line[paren..].find(')').map(|i| paren + i + 1)?;
+    if rel > end {
+        return None;
+    }
+    Some((line_start + open, line_start + end))
+}
+
+fn unwrap_link(source: &str, off: usize) -> Option<Edit> {
+    let (a, b) = link_span(source, off)?;
+    let close = source[a + 1..].find("](").map(|i| a + 1 + i)?;
+    let label = &source[a + 1..close];
+    let new_source = format!("{}{}{}", &source[..a], label, &source[b..]);
+    Some(Edit {
+        start: from_offset(source, a),
+        end: from_offset(source, b),
+        text: label.to_owned(),
+        cursor: from_offset(&new_source, a + label.len()),
+        selection: None,
+    })
+}
+
+pub(crate) fn format_edit(
+    lines: &[String],
+    selection: Option<Selection>,
+    cursor: Position,
+    format: Format,
+) -> Option<Edit> {
+    let source = lines.join("\n");
+    if format == Format::Link
+        && selection.is_none()
+        && let Some(edit) = unwrap_link(&source, to_offset(lines, cursor))
+    {
+        return Some(edit);
+    }
+    let (start, end) = match selection {
+        Some(s) if s.start != s.end => (s.start, s.end),
+        _ => match word_at(lines, cursor) {
+            Some(w) => (w.start, w.end),
+            None => (cursor, cursor),
+        },
+    };
+    let a = to_offset(lines, start);
+    let b = to_offset(lines, end);
+    let inner = &source[a..b];
+    let (open, close) = delimiters(format);
+    let can_unwrap = format != Format::Link
+        && a >= open.len()
+        && source.get(a - open.len()..a) == Some(open)
+        && source.get(b..b + close.len()) == Some(close);
+
+    let (edit_start, edit_end, text, cursor_off) = if can_unwrap {
+        (
+            from_offset(&source, a - open.len()),
+            from_offset(&source, b + close.len()),
+            inner.to_owned(),
+            a - open.len() + inner.len(),
+        )
+    } else if format == Format::Link {
+        let text = format!("[{inner}]()");
+        (start, end, text, a + 1 + inner.len() + 2)
+    } else {
+        let text = format!("{open}{inner}{close}");
+        let cursor_off = if inner.is_empty() {
+            a + open.len()
+        } else {
+            a + open.len() + inner.len() + close.len()
+        };
+        (start, end, text, cursor_off)
+    };
+
+    let new_source = format!(
+        "{}{}{}",
+        &source[..to_offset(lines, edit_start)],
+        text,
+        &source[to_offset(lines, edit_end)..]
+    );
+    Some(Edit {
+        start: edit_start,
+        end: edit_end,
+        text,
+        cursor: from_offset(&new_source, cursor_off),
+        selection: None,
+    })
+}
+
+/// Promote (plain → H1 … → H6 → plain) or demote (H1 → plain; plain is a no-op).
+pub(crate) fn heading_edit(lines: &[String], row: usize, promote: bool) -> Option<Edit> {
+    let line = lines.get(row)?;
+    let trimmed = line.trim_start_matches('#');
+    let level = (line.len() - trimmed.len()).min(6);
+    let next = if promote {
+        if level >= 6 { 0 } else { level + 1 }
+    } else if level == 0 {
+        return None;
+    } else {
+        level - 1
+    };
+    let body = trimmed.trim_start_matches(' ');
+    let text = if next == 0 {
+        body.to_owned()
+    } else {
+        format!("{} {}", "#".repeat(next), body)
+    };
+    let start = Position::new(row, 0);
+    let end = Position::new(row, line.chars().count());
+    let source = lines.join("\n");
+    let new_source = format!(
+        "{}{}{}",
+        &source[..to_offset(lines, start)],
+        text,
+        &source[to_offset(lines, end)..]
+    );
+    Some(Edit {
+        start,
+        end,
+        text: text.clone(),
+        cursor: from_offset(&new_source, to_offset(lines, start) + text.len()),
+        selection: None,
     })
 }
 
@@ -328,5 +475,64 @@ mod tests {
         let l = lines("  a\nb");
         let e = indent_edit(&l, Position::new(1, 1), sel((0, 0), (1, 1)), Indent::Out).unwrap();
         assert_eq!(e.text, "a\nb", "lines with nothing to remove are left alone");
+    }
+
+    #[test]
+    fn wraps_and_unwraps_a_selection() {
+        let l = lines("hello world");
+        let sel = Selection { start: Position::new(0, 0), end: Position::new(0, 5) };
+        let e = format_edit(&l, Some(sel), Position::new(0, 0), Format::Bold).unwrap();
+        assert_eq!(e.text, "**hello**");
+        let new_source = format!("{}{}{}", "", e.text, &l.join("\n")[5..]);
+        let l2 = lines(&new_source);
+        let inner = Selection { start: Position::new(0, 2), end: Position::new(0, 7) };
+        let e2 = format_edit(&l2, Some(inner), Position::new(0, 2), Format::Bold).unwrap();
+        assert_eq!(e2.text, "hello");
+    }
+
+    #[test]
+    fn wraps_word_and_inserts_empty_markers() {
+        let l = lines("say hi");
+        let e = format_edit(&l, None, Position::new(0, 5), Format::Italic).unwrap();
+        assert_eq!(e.text, "*hi*");
+        let empty = lines("");
+        let e2 = format_edit(&empty, None, Position::new(0, 0), Format::Bold).unwrap();
+        assert_eq!(e2.text, "****");
+        assert_eq!((e2.cursor.row, e2.cursor.col), (0, 2));
+        let e3 = format_edit(&empty, None, Position::new(0, 0), Format::Code).unwrap();
+        assert_eq!(e3.text, "``");
+    }
+
+    #[test]
+    fn link_cursor_and_unwrap() {
+        let l = lines("see docs");
+        let sel = Selection { start: Position::new(0, 4), end: Position::new(0, 8) };
+        let e = format_edit(&l, Some(sel), Position::new(0, 4), Format::Link).unwrap();
+        assert_eq!(e.text, "[docs]()");
+        assert_eq!((e.cursor.row, e.cursor.col), (0, 11), "inside the parentheses");
+        let l2 = lines("[docs](https://x.dev)");
+        let e2 = format_edit(&l2, None, Position::new(0, 3), Format::Link).unwrap();
+        assert_eq!(e2.text, "docs");
+        let e3 = format_edit(&lines(""), None, Position::new(0, 0), Format::Link).unwrap();
+        assert_eq!(e3.text, "[]()");
+        assert_eq!((e3.cursor.row, e3.cursor.col), (0, 3));
+    }
+
+    #[test]
+    fn heading_cycles() {
+        assert_eq!(heading_edit(&lines("Title"), 0, true).unwrap().text, "# Title");
+        assert_eq!(heading_edit(&lines("###### Max"), 0, true).unwrap().text, "Max");
+        assert_eq!(heading_edit(&lines("## Mid"), 0, false).unwrap().text, "# Mid");
+        assert!(heading_edit(&lines("Plain"), 0, false).is_none());
+    }
+
+    #[test]
+    fn formatting_handles_multiline_selections() {
+        let l = lines("one\ntwo");
+        let sel = Selection { start: Position::new(0, 1), end: Position::new(1, 2) };
+        let e = format_edit(&l, Some(sel), Position::new(0, 1), Format::Strikethrough).unwrap();
+        assert_eq!(e.text, "~~ne\ntw~~");
+        assert_eq!(e.start, Position::new(0, 1));
+        assert_eq!(e.end, Position::new(1, 2));
     }
 }
