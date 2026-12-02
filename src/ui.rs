@@ -817,7 +817,7 @@ fn draw_list(
 
 fn draw_files(frame: &mut Frame<'_>, picker: &FilePicker) {
     let now = std::time::SystemTime::now();
-    let items = picker
+    let mut items: Vec<Line> = picker
         .visible()
         .iter()
         .map(|&i| {
@@ -839,6 +839,12 @@ fn draw_files(frame: &mut Frame<'_>, picker: &FilePicker) {
             ])
         })
         .collect();
+    if let Some(name) = picker.create_name() {
+        items.push(Line::from(vec![
+            Span::raw("+ ").fg(Color::Green),
+            Span::raw(format!("Create {name}")).fg(Color::Green),
+        ]));
+    }
     let capped = if picker.entries.len() >= crate::workspace::MAX_FILES {
         "+"
     } else {
@@ -1300,6 +1306,21 @@ mod tests {
         assert!(find(&buf, 0..120, "Find & Replace").is_some(), "{}", screen(&buf));
         assert!(find(&buf, 0..120, "Replace").is_some(), "{}", screen(&buf));
         assert!(find(&buf, 0..120, "Match case").is_some(), "{}", screen(&buf));
+        Ok(())
+    }
+
+    #[test]
+    fn picker_shows_the_create_row() -> R {
+        let (_g, root) = fixture()?;
+        fs::write(root.join("a.md"), "a\n")?;
+        let mut t = T::new(&root, Some("a.md"), false, None, 120, 20);
+        t.app.set_root(root.clone());
+        t.send(Event::Key(KeyEvent::new(KeyCode::Char('b'), KeyModifiers::CONTROL)));
+        for c in "idea".chars() {
+            t.send(Event::Key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE)));
+        }
+        let text = screen(t.draw());
+        assert!(text.contains("+ Create idea.md"), "{text}");
         Ok(())
     }
 }

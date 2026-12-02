@@ -916,11 +916,12 @@ impl App {
             .first()
             .and_then(|p| p.document.path())
             .map(Path::to_path_buf);
-        self.prompt = Some(Prompt::Files(FilePicker::new(
-            entries,
-            self.open_buffers(),
-            previous,
-        )));
+        let picker = FilePicker::new(entries, self.open_buffers(), previous);
+        self.prompt = Some(Prompt::Files(if self.read_only {
+            picker
+        } else {
+            picker.allow_create(self.root.clone())
+        }));
     }
 
     fn open_and_report(&mut self, path: &Path) {
@@ -1168,6 +1169,47 @@ impl App {
 
     // ----- prompts -----
 
+    /// Picker create row: open the file if it exists, else a new buffer created on first save.
+    fn create_note(&mut self, path: &Path) {
+        if path.exists() {
+            self.open_and_report(path);
+            return;
+        }
+        // Document::open needs the folder to exist.
+        if let Some(parent) = path.parent()
+            && let Err(e) = std::fs::create_dir_all(parent)
+        {
+            self.set_status(format!("Can't create {}: {e}", parent.display()), true);
+            return;
+        }
+        let rel = path.strip_prefix(&self.root).unwrap_or(path).to_path_buf();
+        let document = match Document::open(self.root.clone(), Some(rel.clone()), true) {
+            Ok(document) => document,
+            Err(e) => {
+                self.set_status(format!("Can't open: {e}"), true);
+                return;
+            }
+        };
+        if self.document.path() == document.path() {
+            return;
+        }
+        match self
+            .parked
+            .iter()
+            .position(|p| p.document.path() == document.path())
+        {
+            Some(i) => self.switch_to(i),
+            None => {
+                self.add_buffer(document);
+                self.switch_to(self.parked.len() - 1);
+            }
+        }
+        self.set_status(
+            format!("New note {} — created on first save", rel.display()),
+            false,
+        );
+    }
+
     fn handle_prompt_key(&mut self, key: KeyEvent, home: Option<&Path>) {
         let Some(prompt) = self.prompt.take() else {
             return;
@@ -1178,6 +1220,11 @@ impl App {
                 FileAction::Stay => self.prompt = Some(Prompt::Files(picker)),
                 FileAction::Close => {}
                 FileAction::Open(path) => self.open_and_report(&path),
+                FileAction::Create(path) => self.create_note(&path),
+                FileAction::Invalid(message) => {
+                    self.set_status(message, true);
+                    self.prompt = Some(Prompt::Files(picker));
+                }
             },
             Prompt::Navigator(mut nav) => {
                 let outline = self.outline();
@@ -2636,6 +2683,39 @@ mod tests {
         assert_eq!(t.app.source(), "fox dog cat", "first undo removes the typed '!'");
         t.send(ctrl('z'));
         assert_eq!(t.app.source(), "cat dog cat", "second undo restores the original");
+        Ok(())
+    }
+
+    #[test]
+    fn picker_creates_new_notes() -> R {
+        let (_g, root) = fixture()?;
+        fs::write(root.join("plan.md"), "# Plan\n")?;
+        let mut t = T::new(&root, Some("plan.md"), false);
+        t.app.set_root(root.clone());
+
+        t.send(ctrl('b')).typed("ideas/todo").send(k(KeyCode::Enter));
+        assert!(t.app.prompt().is_none());
+        assert_eq!(t.app.document.path(), Some(root.join("ideas/todo.md").as_path()));
+        assert!(root.join("ideas").is_dir(), "parent folders are created at once");
+        assert!(!root.join("ideas/todo.md").exists(), "the file waits for its first save");
+        t.typed("x").send(ctrl('s'));
+        assert_eq!(fs::read_to_string(root.join("ideas/todo.md"))?, "x");
+
+        t.send(ctrl('b')).typed("../x").send(k(KeyCode::Enter));
+        assert!(t.status().contains("must stay inside"), "{}", t.status());
+        assert!(matches!(t.app.prompt(), Some(Prompt::Files(_))), "the picker stays open");
+        t.send(k(KeyCode::Esc));
+
+        fs::create_dir(root.join("old"))?;
+        fs::write(root.join("old/a.md"), "archived\n")?;
+        t.app.config.files.ignore = vec!["old".into()];
+        t.send(ctrl('b')).typed("old/a").send(k(KeyCode::Enter));
+        assert_eq!(t.app.source(), "archived\n", "an existing but unscanned file opens");
+
+        let mut v = T::new(&root, Some("plan.md"), true);
+        v.app.set_root(root.clone());
+        v.send(ctrl('b')).typed("zzz").send(k(KeyCode::Enter));
+        assert!(matches!(v.app.prompt(), Some(Prompt::Files(_))), "--view never creates");
         Ok(())
     }
 }

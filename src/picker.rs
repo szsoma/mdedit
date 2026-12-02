@@ -1,10 +1,13 @@
 //! Fuzzy ranking for the Navigator and the file picker.
 
-use std::path::PathBuf;
+use std::path::{Component, Path, PathBuf};
 
 use ratatui::crossterm::event::{KeyCode, KeyEvent};
 
-use crate::{app::LineField, workspace::FileEntry};
+use crate::{
+    app::LineField,
+    workspace::{self, FileEntry},
+};
 
 /// Greedy case-insensitive subsequence match. Higher is better; `None` means no match.
 pub(crate) fn fuzzy_score(query: &str, candidate: &str) -> Option<i64> {
@@ -44,11 +47,28 @@ pub(crate) fn rank<'a>(query: &str, items: impl IntoIterator<Item = &'a str>) ->
     scored.into_iter().map(|(_, i)| i).collect()
 }
 
+/// Resolve a typed note name under `root`. Only plain, non-hidden path components are allowed.
+pub(crate) fn create_target(root: &Path, name: &str) -> Result<PathBuf, String> {
+    let rel = Path::new(name);
+    let plain = rel.components().all(|c| match c {
+        Component::Normal(part) => !part.to_string_lossy().starts_with('.'),
+        _ => false,
+    });
+    if name.is_empty() || !plain {
+        return Err(format!("Note names must stay inside {}", root.display()));
+    }
+    Ok(root.join(rel))
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum FileAction {
     Stay,
     Close,
     Open(PathBuf),
+    /// Create this new note (an absolute path under the workspace root).
+    Create(PathBuf),
+    /// The typed name was refused; the message says why.
+    Invalid(String),
 }
 
 #[derive(Debug)]
@@ -58,6 +78,8 @@ pub(crate) struct FilePicker {
     pub(crate) entries: Vec<FileEntry>,
     /// Open buffers with their dirty flag, active first, then most recently used.
     pub(crate) open: Vec<(PathBuf, bool)>,
+    /// Set when typing an unknown name may create a note under this root.
+    pub(crate) create_root: Option<PathBuf>,
 }
 
 impl FilePicker {
@@ -71,6 +93,7 @@ impl FilePicker {
             selected: 0,
             entries,
             open,
+            create_root: None,
         };
         if let Some(previous) = previous {
             picker.selected = picker
@@ -80,6 +103,31 @@ impl FilePicker {
                 .unwrap_or(0);
         }
         picker
+    }
+
+    pub(crate) fn allow_create(mut self, root: PathBuf) -> Self {
+        self.create_root = Some(root);
+        self
+    }
+
+    /// The note the create row would make, or `None` when no create row is shown.
+    pub(crate) fn create_name(&self) -> Option<String> {
+        self.create_root.as_ref()?;
+        let name = self.filter.text.trim();
+        if name.is_empty() {
+            return None;
+        }
+        let exact = self.entries.iter().any(|e| {
+            e.rel == name || Path::new(&e.rel).with_extension("").to_string_lossy() == name
+        });
+        if exact {
+            return None;
+        }
+        Some(if workspace::is_markdown(Path::new(name)) {
+            name.to_owned()
+        } else {
+            format!("{name}.md")
+        })
     }
 
     /// Indices into `entries`: open buffers first when the filter is empty, else best match first.
@@ -108,9 +156,18 @@ impl FilePicker {
             KeyCode::Esc => return FileAction::Close,
             KeyCode::Up => self.selected = self.selected.saturating_sub(1),
             KeyCode::Down => {
-                self.selected = (self.selected + 1).min(visible.len().saturating_sub(1))
+                let rows = visible.len() + usize::from(self.create_name().is_some());
+                self.selected = (self.selected + 1).min(rows.saturating_sub(1))
             }
             KeyCode::Enter => {
+                if self.selected >= visible.len()
+                    && let (Some(name), Some(root)) = (self.create_name(), &self.create_root)
+                {
+                    return match create_target(root, &name) {
+                        Ok(path) => FileAction::Create(path),
+                        Err(message) => FileAction::Invalid(message),
+                    };
+                }
                 return visible.get(self.selected).map_or(FileAction::Stay, |&i| {
                     FileAction::Open(self.entries[i].path.clone())
                 });
@@ -129,7 +186,9 @@ impl FilePicker {
 mod tests {
     use super::*;
     use crate::workspace::FileEntry;
-    use std::path::PathBuf;
+    use crate::app::LineField;
+    use ratatui::crossterm::event::{KeyCode, KeyEvent};
+    use std::path::{Path, PathBuf};
 
     fn entry(rel: &str) -> FileEntry {
         FileEntry {
@@ -170,5 +229,58 @@ mod tests {
     fn ranks_best_first_and_keeps_order_when_empty() {
         assert_eq!(rank("", ["b", "a"]), [0, 1]);
         assert_eq!(rank("a", ["b", "xa", "a"]), [2, 1]);
+    }
+
+    fn press(p: &mut FilePicker, code: KeyCode) -> FileAction {
+        p.handle(&KeyEvent::from(code))
+    }
+
+    #[test]
+    fn offers_to_create_unknown_names() {
+        let entries = vec![entry("plan.md"), entry("docs/spec.md")];
+        let mut p = FilePicker::new(entries.clone(), vec![], None).allow_create(PathBuf::from("/r"));
+        assert_eq!(p.create_name(), None, "empty filter");
+        p.filter = LineField::new("plan");
+        assert_eq!(p.create_name(), None, "exact match without the extension");
+        p.filter = LineField::new("docs/spec.md");
+        assert_eq!(p.create_name(), None, "exact match");
+        p.filter = LineField::new(" ideas/todo ");
+        assert_eq!(p.create_name().as_deref(), Some("ideas/todo.md"));
+        p.filter = LineField::new("notes.markdown");
+        assert_eq!(p.create_name().as_deref(), Some("notes.markdown"));
+
+        let mut view = FilePicker::new(entries, vec![], None);
+        view.filter = LineField::new("zzz");
+        assert_eq!(view.create_name(), None, "no create row without allow_create");
+    }
+
+    #[test]
+    fn create_targets_stay_inside_the_root() {
+        let root = Path::new("/r");
+        assert_eq!(create_target(root, "ideas/todo.md"), Ok(PathBuf::from("/r/ideas/todo.md")));
+        for bad in ["/etc/x.md", "../x.md", "a/../x.md", "./x.md", ".hidden.md", "dir/.md"] {
+            assert!(create_target(root, bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn enter_on_the_create_row_creates() {
+        let mut p = FilePicker::new(vec![entry("plan.md")], vec![], None)
+            .allow_create(PathBuf::from("/r"));
+        for c in "zzz".chars() {
+            press(&mut p, KeyCode::Char(c));
+        }
+        assert_eq!(press(&mut p, KeyCode::Enter), FileAction::Create("/r/zzz.md".into()));
+
+        p.filter = LineField::new("../x");
+        p.selected = 0;
+        assert!(matches!(press(&mut p, KeyCode::Enter), FileAction::Invalid(_)));
+
+        p.filter = LineField::new("pl");
+        p.selected = 0;
+        assert_eq!(press(&mut p, KeyCode::Enter), FileAction::Open("/r/plan.md".into()));
+        press(&mut p, KeyCode::Down);
+        assert_eq!(p.selected, 1, "the create row follows the matches");
+        assert_eq!(press(&mut p, KeyCode::Enter), FileAction::Create("/r/pl.md".into()));
     }
 }
