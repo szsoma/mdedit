@@ -900,7 +900,7 @@ impl App {
             .modifiers
             .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT | KeyModifiers::SUPER)
         {
-            self.set_status("Unknown editing key — Ctrl+D b/i/c/s/l/h/H", true);
+            self.set_status("Unknown editing key — Ctrl+D b/i/c/s/l/h/H/x", true);
             return;
         }
         let shift = key.modifiers.contains(KeyModifiers::SHIFT);
@@ -912,6 +912,7 @@ impl App {
             KeyCode::Char('l') if !shift => self.apply_format(editing::Format::Link),
             KeyCode::Char('h') if !shift => self.apply_heading(true),
             KeyCode::Char('H') => self.apply_heading(false),
+            KeyCode::Char('x') if !shift => self.toggle_task_at_cursor(),
             KeyCode::Up => {
                 let before = self.source();
                 self.move_line(true);
@@ -922,7 +923,7 @@ impl App {
                 self.move_line(false);
                 self.record_group(before);
             }
-            _ => self.set_status("Unknown editing key — Ctrl+D b/i/c/s/l/h/H", true),
+            _ => self.set_status("Unknown editing key — Ctrl+D b/i/c/s/l/h/H/x", true),
         }
     }
 
@@ -1022,6 +1023,21 @@ impl App {
 
     pub(crate) fn outline(&self) -> Outline {
         outline::parse(&self.source())
+    }
+
+    /// Ctrl+D x: flip the task box on the cursor's line.
+    fn toggle_task_at_cursor(&mut self) {
+        let row = self.editor.cursor().0;
+        let line = self.editor.lines()[row].clone();
+        match outline::task_on_line(&line) {
+            Some((col, checked)) => self.toggle_task(&TaskItem {
+                row,
+                col,
+                checked,
+                text: String::new(),
+            }),
+            None => self.set_status("No task on this line", false),
+        }
     }
 
     /// Flip one checkbox as an ordinary edit. A clean buffer with a file saves at once.
@@ -1977,6 +1993,35 @@ mod tests {
                 .map(|s| s.text.clone())
                 .unwrap_or_default()
         }
+    }
+
+    #[test]
+    fn ctrl_d_x_ticks_the_task_on_the_cursor_line() -> R {
+        let (_g, root) = fixture()?;
+        fs::write(root.join("t.md"), "- [ ] one\ntext\n")?;
+        let mut t = T::new(&root, Some("t.md"), false);
+        t.send(ctrl('d')).send(k(KeyCode::Char('x')));
+        assert_eq!(t.app.source(), "- [x] one\ntext\n");
+        assert_eq!(
+            fs::read_to_string(root.join("t.md"))?,
+            "- [x] one\ntext\n",
+            "a clean buffer saves at once"
+        );
+        t.send(ctrl('z'));
+        assert_eq!(t.app.source(), "- [ ] one\ntext\n", "one undo step");
+
+        t.send(k(KeyCode::Down)).send(ctrl('d')).send(k(KeyCode::Char('x')));
+        assert_eq!(t.status(), "No task on this line");
+
+        t.send(k(KeyCode::Home)).typed("!");
+        t.send(k(KeyCode::Up)).send(ctrl('d')).send(k(KeyCode::Char('x')));
+        assert_eq!(t.app.source(), "- [x] one\n!text\n");
+        assert_eq!(
+            fs::read_to_string(root.join("t.md"))?,
+            "- [x] one\ntext\n",
+            "a dirty buffer is only marked, not saved"
+        );
+        Ok(())
     }
 
     #[test]

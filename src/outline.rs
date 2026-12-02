@@ -140,6 +140,26 @@ pub(crate) fn parse(source: &str) -> Outline {
     out
 }
 
+/// The box of a `- [ ]` / `* [x]` / `+ [X]` task item on one source line, at any indent:
+/// (char column of the character between the brackets, checked).
+pub(crate) fn task_on_line(line: &str) -> Option<(usize, bool)> {
+    let indent = line.chars().take_while(|&c| c == ' ' || c == '\t').count();
+    let mut c = line.chars().skip(indent);
+    let (bullet, space, open, mark, close) = (c.next()?, c.next()?, c.next()?, c.next()?, c.next()?);
+    if !matches!(bullet, '-' | '*' | '+') || space != ' ' || open != '[' || close != ']' {
+        return None;
+    }
+    let checked = match mark {
+        ' ' => false,
+        'x' | 'X' => true,
+        _ => return None,
+    };
+    if c.next().is_some_and(|after| after != ' ') {
+        return None;
+    }
+    Some((indent + 3, checked))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -183,6 +203,20 @@ mod tests {
             .map(|l| (l.row, l.start, l.end, l.dest.as_str()))
             .collect();
         assert_eq!(links, [(5, 4, 19, "#goals"), (5, 24, 46, "../spec.md#api")]);
+    }
+
+    #[test]
+    fn finds_the_task_on_a_line() {
+        assert_eq!(task_on_line("- [ ] one"), Some((3, false)));
+        assert_eq!(task_on_line("* [x] done"), Some((3, true)));
+        assert_eq!(task_on_line("+ [X] done"), Some((3, true)));
+        assert_eq!(task_on_line("    - [ ] nested"), Some((7, false)));
+        assert_eq!(task_on_line("\t- [ ]"), Some((4, false)));
+        assert_eq!(task_on_line("- plain item"), None);
+        assert_eq!(task_on_line("text with - [ ] inside"), None);
+        assert_eq!(task_on_line("- [y] no"), None);
+        assert_eq!(task_on_line("- [ ]x"), None);
+        assert_eq!(task_on_line(""), None);
     }
 
     #[test]
