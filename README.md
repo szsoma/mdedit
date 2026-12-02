@@ -32,7 +32,7 @@ mdedit opens Markdown files in your terminal, shows the rendered result next to 
 - **Task checkboxes.** The Navigator's Tasks tab lists every `- [ ]` item. `Space` ticks it. If you have no unsaved edits, the file saves at once, so an agent sees the tick straight away. The preview footer shows progress, such as `3/7 tasks`.
 - **Streaming stdin viewer.** `cmd | mdedit --view -` renders Markdown as it arrives.
 - **Crash recovery.** mdedit writes unsaved edits to a private recovery folder every 2 seconds. After a crash, reopening the file offers to restore them, and `mdedit --recover` lists everything left behind.
-- **Scratch notes.** `mdedit -s` opens a private notes folder (`~/.local/share/mdedit/notes` by default) on your most recent note. Notes save by themselves a second after you stop typing, and before you switch notes or quit.
+- **Scratch notes.** `mdedit -s` opens a private notes folder (`[scratch] notes_dir`, else `$XDG_DATA_HOME/mdedit/notes`, else `~/.local/share/mdedit/notes`) on your most recent note. Notes save by themselves a second after you stop typing, and before you switch notes or quit.
 
 ## Requirements
 
@@ -111,7 +111,7 @@ recovery = true       # write crash-recovery copies of unsaved edits
 ignore = ["archive", "docs/old"]   # extra names or relative paths the file picker skips
 
 [scratch]
-notes_dir = "~/notes"              # where mdedit -s keeps notes
+notes_dir = "~/notes"              # where mdedit -s keeps notes; else $XDG_DATA_HOME/mdedit/notes, else ~/.local/share/mdedit/notes
 ```
 
 A missing file means defaults. If the file is invalid or has an unknown key, mdedit uses the defaults and shows `Config ignored: …` in the footer.
@@ -142,7 +142,7 @@ You can also pipe an agent's output straight in: `agent-cmd | mdedit --view -`.
 - Recovery doesn't work for files whose path contains a newline.
 - Saving replaces the file, which breaks hard links to it and drops extended attributes.
 - `Tab` always indents the whole line; it no longer inserts spaces in the middle of a line.
-- Autosave runs only in `--scratch` sessions.
+- Autosave runs only in `--scratch` sessions. It pauses while the file has changed on disk under unsaved edits, until you reload with `Ctrl+L` or save elsewhere with `F2`.
 - No mouse support, on purpose, so the terminal's own text selection keeps working.
 
 ## Development

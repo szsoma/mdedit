@@ -479,7 +479,7 @@ impl App {
         self.autosave_tried = Some(self.source());
         let status = self.status.take();
         self.save(SavePurpose::Save);
-        if !self.is_dirty() {
+        if !self.is_dirty() && !status.as_ref().is_some_and(|s| s.text.contains("save to keep")) {
             self.status = status;
         }
     }
@@ -1177,7 +1177,13 @@ impl App {
             });
         match editing::indent_edit(&lines, editing::Position::new(row, col), selection, dir) {
             Some(edit) => self.apply_edit(edit),
-            None => self.set_status("Nothing to outdent", false),
+            None => {
+                let msg = match dir {
+                    editing::Indent::In => "Nothing to indent",
+                    editing::Indent::Out => "Nothing to outdent",
+                };
+                self.set_status(msg, false);
+            }
         }
     }
 
@@ -1264,16 +1270,23 @@ impl App {
             .iter()
             .position(|p| p.document.path() == document.path())
         {
-            Some(i) => self.switch_to(i),
+            Some(i) => {
+                self.switch_to(i);
+                self.offer_recovery();
+            }
             None => {
                 self.add_buffer(document);
                 self.switch_to(self.parked.len() - 1);
+                self.offer_recovery();
+                // Keep a failed save of the previous buffer visible.
+                if !self.status.as_ref().is_some_and(|s| s.error) {
+                    self.set_status(
+                        format!("New note {} — created on first save", rel.display()),
+                        false,
+                    );
+                }
             }
         }
-        self.set_status(
-            format!("New note {} — created on first save", rel.display()),
-            false,
-        );
     }
 
     fn handle_prompt_key(&mut self, key: KeyEvent, home: Option<&Path>) {
@@ -2838,6 +2851,111 @@ mod tests {
             "elsewhere",
             "autosave never overwrites a file changed on disk"
         );
+        Ok(())
+    }
+
+    /// Make `dir` unwritable; the returned guard restores it on drop.
+    struct Locked(PathBuf);
+    impl Locked {
+        fn new(dir: &Path) -> Self {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(dir, fs::Permissions::from_mode(0o555)).unwrap();
+            Self(dir.to_path_buf())
+        }
+        fn unlock(&self) {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&self.0, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+    }
+    impl Drop for Locked {
+        fn drop(&mut self) {
+            self.unlock();
+        }
+    }
+
+    #[test]
+    fn create_note_keeps_a_failed_save_error_visible() -> R {
+        let (_g, root) = fixture()?;
+        fs::create_dir(root.join("locked"))?;
+        fs::write(root.join("locked/n.md"), "")?;
+        let mut t = T::new(&root, Some("locked/n.md"), false);
+        t.app.set_root(root.clone());
+        t.app.enable_autosave();
+        t.typed("x");
+        let _lock = Locked::new(&root.join("locked"));
+        t.send(ctrl('b')).typed("fresh").send(k(KeyCode::Enter));
+        assert!(t.status().starts_with("Not saved"), "{}", t.status());
+        Ok(())
+    }
+
+    #[test]
+    fn create_note_on_an_open_buffer_does_not_claim_creation() -> R {
+        let (_g, root) = fixture()?;
+        fs::write(root.join("a.md"), "a")?;
+        let mut t = T::new(&root, Some("a.md"), false);
+        t.app.set_root(root.clone());
+        t.app.create_note(&root.join("fresh.md"));
+        t.app.open_path(&root.join("a.md"))?;
+        t.app.set_status("marker", false);
+        t.app.create_note(&root.join("fresh.md"));
+        assert_eq!(t.app.document.path(), Some(root.join("fresh.md").as_path()));
+        assert!(!t.status().contains("created on first save"), "{}", t.status());
+        Ok(())
+    }
+
+    #[test]
+    fn autosave_drops_a_save_to_keep_status() -> R {
+        let (_g, root) = fixture()?;
+        fs::write(root.join("n.md"), "")?;
+        let mut t = T::new(&root, Some("n.md"), false);
+        t.app.enable_autosave();
+        t.typed("hi");
+        t.app.set_status("Restored unsaved edits \u{2014} save to keep them", false);
+        let t0 = Instant::now();
+        t.app.tick(t0);
+        t.app.tick(t0 + Duration::from_secs(1));
+        assert_eq!(fs::read_to_string(root.join("n.md"))?, "hi");
+        assert!(!t.status().contains("save to keep"), "{}", t.status());
+        Ok(())
+    }
+
+    #[test]
+    fn tab_on_blank_selected_lines_says_nothing_to_indent() -> R {
+        let (_g, root) = fixture()?;
+        let mut t = T::new(&root, None, false);
+        t.paste("\n\n");
+        t.send(key(KeyCode::Up, KeyModifiers::SHIFT));
+        t.send(key(KeyCode::Up, KeyModifiers::SHIFT));
+        assert!(t.app.editor.selection_range().is_some());
+        t.send(k(KeyCode::Tab));
+        assert_eq!(t.status(), "Nothing to indent");
+        Ok(())
+    }
+
+    #[test]
+    fn a_failed_autosave_is_not_retried_until_the_source_changes() -> R {
+        let (_g, root) = fixture()?;
+        fs::create_dir(root.join("locked"))?;
+        fs::write(root.join("locked/n.md"), "")?;
+        let mut t = T::new(&root, Some("locked/n.md"), false);
+        t.app.enable_autosave();
+        t.typed("a");
+        let lock = Locked::new(&root.join("locked"));
+        let t0 = Instant::now();
+        t.app.tick(t0);
+        t.app.tick(t0 + Duration::from_secs(1));
+        assert!(t.status().starts_with("Not saved"), "{}", t.status());
+
+        t.app.set_status("marker", false);
+        t.app.tick(t0 + Duration::from_secs(3));
+        t.app.tick(t0 + Duration::from_secs(5));
+        assert_eq!(t.status(), "marker", "no retry for the same source");
+
+        lock.unlock();
+        t.typed("b");
+        t.app.tick(t0 + Duration::from_secs(6));
+        t.app.tick(t0 + Duration::from_secs(8));
+        assert_eq!(fs::read_to_string(root.join("locked/n.md"))?, "ab");
         Ok(())
     }
 }

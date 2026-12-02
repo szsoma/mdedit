@@ -573,7 +573,8 @@ fn draw_footer(frame: &mut Frame<'_>, area: Rect, app: &App, preview: &Preview, 
         } else {
             String::new()
         };
-        Line::from(format!(" {}%{follow}{tasks}", preview.percent()))
+        let scratch = if app.autosave() { " · Scratch · autosave" } else { "" };
+        Line::from(format!(" {}%{follow}{tasks}{scratch}", preview.percent()))
     };
     let hints = if app.read_only() {
         "q quit · G follow · o outline · f files · ^G help "
@@ -861,7 +862,11 @@ fn draw_files(frame: &mut Frame<'_>, picker: &FilePicker) {
         items,
         picker.selected,
         Vec::new(),
-        "Enter open · Esc close",
+        if picker.create_name().is_some() {
+            "Enter open or create · Esc close"
+        } else {
+            "Enter open · Esc close"
+        },
     );
 }
 
@@ -1335,6 +1340,36 @@ mod tests {
         t.app.enable_autosave();
         let text = screen(t.draw());
         assert!(text.contains("2 words · Scratch · autosave"), "{text}");
+        Ok(())
+    }
+
+    #[test]
+    fn footer_shows_scratch_autosave_in_preview() -> R {
+        let (_g, root) = fixture()?;
+        fs::write(root.join("a.md"), "two words\n")?;
+        let mut t = T::new(&root, Some("a.md"), false, None, 120, 10);
+        t.app.enable_autosave();
+        t.send(Event::Key(KeyEvent::new(KeyCode::F(3), KeyModifiers::NONE)));
+        t.send(Event::Key(KeyEvent::new(KeyCode::F(3), KeyModifiers::NONE)));
+        let text = screen(t.draw());
+        assert!(text.contains("Scratch · autosave"), "{text}");
+        assert!(text.contains('%'), "{text}");
+        Ok(())
+    }
+
+    #[test]
+    fn file_picker_hint_mentions_create_only_when_it_can() -> R {
+        let (_g, root) = fixture()?;
+        fs::write(root.join("a.md"), "x\n")?;
+        let mut t = T::new(&root, Some("a.md"), false, None, 120, 20);
+        t.send(Event::Key(KeyEvent::new(KeyCode::Char('b'), KeyModifiers::CONTROL)));
+        let text = screen(t.draw());
+        assert!(!text.contains("Enter open or create"), "{text}");
+        for c in "idea".chars() {
+            t.send(Event::Key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE)));
+        }
+        let text = screen(t.draw());
+        assert!(text.contains("Enter open or create · Esc close"), "{text}");
         Ok(())
     }
 }

@@ -51,7 +51,10 @@ pub(crate) fn rank<'a>(query: &str, items: impl IntoIterator<Item = &'a str>) ->
 pub(crate) fn create_target(root: &Path, name: &str) -> Result<PathBuf, String> {
     let rel = Path::new(name);
     let plain = rel.components().all(|c| match c {
-        Component::Normal(part) => !part.to_string_lossy().starts_with('.'),
+        Component::Normal(part) => {
+            let part = part.to_string_lossy();
+            !part.starts_with('.') && !part.starts_with('~')
+        }
         _ => false,
     });
     if name.is_empty() || !plain {
@@ -258,7 +261,7 @@ mod tests {
     fn create_targets_stay_inside_the_root() {
         let root = Path::new("/r");
         assert_eq!(create_target(root, "ideas/todo.md"), Ok(PathBuf::from("/r/ideas/todo.md")));
-        for bad in ["/etc/x.md", "../x.md", "a/../x.md", "./x.md", ".hidden.md", "dir/.md"] {
+        for bad in ["/etc/x.md", "../x.md", "a/../x.md", "./x.md", ".hidden.md", "dir/.md", "~/x.md", "a/~b.md"] {
             assert!(create_target(root, bad).is_err(), "{bad}");
         }
     }
