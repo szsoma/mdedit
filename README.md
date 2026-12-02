@@ -26,11 +26,11 @@ mdedit opens Markdown files in your terminal, shows the rendered result next to 
 - **Mac-friendly keys.** Copy and cut go to the macOS clipboard, and multiline paste with `Cmd+V` works. Editing keys use plain `Ctrl` chords that need no terminal configuration; `Opt`/`Cmd` variants are optional accents where a terminal sends them.
 - **Markdown-aware Enter.** Pressing Enter continues lists, numbered items, task boxes and quotes. On an empty item, Enter removes the marker instead. `Tab` and `Shift+Tab` indent and outdent the line, or every selected line, by two spaces.
 - **Find & replace.** A two-field prompt with next/previous, replace one or several, a match count and a case-sensitivity toggle. Every replacement is a single undo step.
-- **Inline formatting.** `Ctrl+D` then a letter toggles bold, italic, inline code, strikethrough or a link around the selection (or the word under the cursor), and promotes or demotes headings.
+- **Inline formatting.** `Ctrl+D` then a letter toggles bold, italic, inline code, strikethrough or a link around the selection (or the word under the cursor), and promotes or demotes headings. The prefix works only with the source focused (`F6` switches focus).
 - **Several files and a file picker.** Open several files at once, or a whole folder with `mdedit DIR`. `Ctrl+B` opens a fuzzy picker of the `.md`, `.markdown` and `.mdx` files in the workspace. Open buffers come first, then the most recently modified files. `Ctrl+B` `Enter` flips between two files. Switching keeps unsaved edits, undo history and scroll position. On quit, mdedit asks about each file with unsaved edits. Type a name that doesn't exist and press Enter on `+ Create <name>` to start a new note; it's written on first save.
 - **Changes since last seen.** When a reload brings in new content, the header shows `Δ +A −R` against what you saw before. The Navigator's Changes tab lists each hunk, `]` and `[` jump between them, and `d` marks everything as seen.
 - **Outline and links.** `Ctrl+N` opens the Navigator on a fuzzy-filtered outline of the headings. `Enter` jumps there in both the source and the preview. With the cursor inside a link, `Ctrl+N` follows it instead. `#anchor` links jump to the heading, relative `.md` links open the file, and other links are copied to the clipboard.
-- **Task checkboxes.** The Navigator's Tasks tab lists every `- [ ]` item. `Space` ticks it. If you have no unsaved edits, the file saves at once, so an agent sees the tick straight away. The preview footer shows progress, such as `3/7 tasks`.
+- **Task checkboxes.** The Navigator's Tasks tab lists every `- [ ]` item. `Space` ticks it. If you have no unsaved edits, the file saves at once, so an agent sees the tick straight away. The preview footer shows progress, such as `3/7 tasks`. In the editor, `Ctrl+D x` ticks the task on the cursor's line.
 - **Streaming stdin viewer.** `cmd | mdedit --view -` renders Markdown as it arrives.
 - **Crash recovery.** mdedit writes unsaved edits to a private recovery folder every 2 seconds. After a crash, reopening the file offers to restore them, and `mdedit --recover` lists everything left behind.
 - **Scratch notes.** `mdedit -s` opens a private notes folder (`[scratch] notes_dir`, else `$XDG_DATA_HOME/mdedit/notes`, else `~/.local/share/mdedit/notes`) on your most recent note. Notes save by themselves a second after you stop typing, and before you switch notes or quit.
@@ -80,15 +80,16 @@ Paths can be absolute or relative to the current folder. The Save As prompt also
 | Paste | `Cmd+V` |
 | Delete previous / next word | `Ctrl+W` / `Ctrl+Delete` |
 | Delete to line start / end | `Ctrl+U` / `Ctrl+K` |
-| Move line up / down | `Ctrl+↑` / `Ctrl+↓` |
+| Move line up / down | `Ctrl+↑` / `Ctrl+↓` · `Ctrl+D ↑` / `Ctrl+D ↓` |
 | Indent / outdent line or selection | `Tab` / `Shift+Tab` |
 | Word / line jumps | `Ctrl+←` `Ctrl+→` · `Ctrl+A` / `Ctrl+E` |
 | Find & Replace | `Ctrl+F` |
 | Replace current / replace all | `Ctrl+R` / `Ctrl+Shift+R` |
 | Prompt: next / previous / switch field / case toggle | `Enter` / `Shift+Enter` · `Tab` · `Space` |
-| Editing prefix | `Ctrl+D` |
+| Editing prefix (source focus only; `Esc` cancels) | `Ctrl+D` |
 | Bold / italic / code / strikethrough / link | `Ctrl+D b` `i` `c` `s` `l` |
 | Heading promote / demote | `Ctrl+D h` / `Ctrl+D H` |
+| Tick the task on the cursor's line | `Ctrl+D x` |
 | Reload from disk | `Ctrl+L` |
 | Navigator (Outline), or follow the link under the cursor | `F5` · `Ctrl+N` |
 | File picker | `F4` · `Ctrl+B` |
@@ -141,7 +142,6 @@ You can also pipe an agent's output straight in: `agent-cmd | mdedit --view -`.
 
 ## Known limits
 
-- Undoing a task toggle takes two `Ctrl+Z` presses.
 - The file picker doesn't read `.gitignore`, and it skips symlinked files.
 - Jumps to tasks and changes put the preview near the line, not exactly on it. Only heading jumps are exact.
 - If another process reuses a crashed session's PID, its recovery file stays hidden until that process exits.
@@ -149,6 +149,8 @@ You can also pipe an agent's output straight in: `agent-cmd | mdedit --view -`.
 - Saving replaces the file, which breaks hard links to it and drops extended attributes.
 - `Tab` always indents the whole line; it no longer inserts spaces in the middle of a line.
 - Autosave runs only in `--scratch` sessions. It pauses while the file has changed on disk under unsaved edits, until you reload with `Ctrl+L` or save elsewhere with `F2`.
+- Find & replace is literal; there is no regex mode or replace-within-selection.
+- Formatting commands wrap a selection or a word; block-level formatting (quotes, fenced code, tables) is not included.
 - No mouse support, on purpose, so the terminal's own text selection keeps working.
 
 ## Development
@@ -181,3 +183,7 @@ Design documents:
 - [v1 design specification](docs/superpowers/specs/2026-11-25-mdedit-design.md)
 - [v1 implementation plan](docs/superpowers/plans/2026-11-25-mdedit-implementation.md)
 - [v2.0 implementation plan](docs/superpowers/plans/2026-11-29-mdedit-v2.md)
+- [v3 editing design specification](docs/superpowers/specs/2026-11-30-mdedit-v3-editing-design.md)
+- [v3 editing implementation plan](docs/superpowers/plans/2026-11-30-mdedit-v3-editing.md)
+- [v4 notes design specification](docs/superpowers/specs/2026-12-02-mdedit-v4-notes-design.md)
+- [v4 notes implementation plan](docs/superpowers/plans/2026-12-02-mdedit-v4-notes.md)
