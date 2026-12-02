@@ -22,6 +22,13 @@ pub(crate) struct FilesConfig {
     pub(crate) ignore: Vec<String>,
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub(crate) struct ScratchConfig {
+    /// Notes folder for `--scratch`; `~/` expands, a relative value is under home.
+    pub(crate) notes_dir: Option<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub(crate) struct Config {
@@ -30,6 +37,7 @@ pub(crate) struct Config {
     pub(crate) follow: bool,
     pub(crate) recovery: bool,
     pub(crate) files: FilesConfig,
+    pub(crate) scratch: ScratchConfig,
 }
 
 impl Default for Config {
@@ -40,6 +48,7 @@ impl Default for Config {
             follow: false,
             recovery: true,
             files: FilesConfig::default(),
+            scratch: ScratchConfig::default(),
         }
     }
 }
@@ -75,6 +84,17 @@ mod tests {
     use crate::document::tests::fixture;
 
     type R = Result<(), Box<dyn std::error::Error>>;
+
+    #[test]
+    fn parses_scratch_notes_dir() -> R {
+        let (_g, root) = fixture()?;
+        fs::write(root.join("s.toml"), "[scratch]\nnotes_dir = \"~/notes\"\n")?;
+        let (c, w) = load(Some(&root.join("s.toml")));
+        assert_eq!(w, None);
+        assert_eq!(c.scratch.notes_dir.as_deref(), Some("~/notes"));
+        assert_eq!(Config::default().scratch.notes_dir, None);
+        Ok(())
+    }
 
     #[test]
     fn resolves_config_path() {

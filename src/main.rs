@@ -6,6 +6,7 @@ mod diff;
 mod document;
 mod editing;
 mod navigator;
+mod notes;
 mod outline;
 mod picker;
 mod recovery;
@@ -16,6 +17,7 @@ mod workspace;
 use std::{
     env,
     io::{self, IsTerminal},
+    path::Path,
     process::ExitCode,
 };
 
@@ -78,10 +80,32 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+    let xdg = env::var_os("XDG_CONFIG_HOME").map(std::path::PathBuf::from);
+    let (config, warning) =
+        config::load(config::config_path(xdg.as_deref(), home.as_deref()).as_deref());
+    let scratch_dir = if matches!(launch, cli::Launch::Scratch) {
+        let xdg_data = env::var_os("XDG_DATA_HOME").map(std::path::PathBuf::from);
+        let Some(dir) = notes::notes_dir(
+            config.scratch.notes_dir.as_deref(),
+            xdg_data.as_deref(),
+            home.as_deref(),
+        ) else {
+            eprintln!("mdedit: no notes folder: set HOME or [scratch] notes_dir in config.toml");
+            return ExitCode::FAILURE;
+        };
+        if let Err(error) = notes::ensure_dir(&dir) {
+            eprintln!("mdedit: can't create notes folder {}: {error}", dir.display());
+            return ExitCode::FAILURE;
+        }
+        Some(dir.canonicalize().unwrap_or(dir))
+    } else {
+        None
+    };
     let (paths, read_only, from_stdin) = match launch {
         cli::Launch::Edit(paths) => (paths, false, false),
         cli::Launch::View(paths) => (paths, true, false),
         cli::Launch::ViewStdin => (Vec::new(), true, true),
+        cli::Launch::Scratch => (Vec::new(), false, false),
         cli::Launch::Help | cli::Launch::Version | cli::Launch::Recover(_) => unreachable!(),
     };
     // A single directory argument becomes the workspace root (V2-06).
@@ -92,9 +116,15 @@ fn main() -> ExitCode {
         }
         _ => None,
     };
-    let base = dir_root.clone().unwrap_or_else(|| launch_dir.clone());
+    let base = scratch_dir
+        .clone()
+        .or_else(|| dir_root.clone())
+        .unwrap_or_else(|| launch_dir.clone());
     // Open every document first so file errors win over the terminal check.
-    let targets: Vec<Option<std::path::PathBuf>> = if dir_root.is_some() || paths.is_empty() {
+    let targets: Vec<Option<std::path::PathBuf>> = if let Some(dir) = &scratch_dir {
+        let note = notes::initial_note(dir, &config.files.ignore);
+        vec![Some(note.strip_prefix(dir).map_or(note.clone(), Path::to_path_buf))]
+    } else if dir_root.is_some() || paths.is_empty() {
         vec![None]
     } else {
         paths.into_iter().map(Some).collect()
@@ -124,18 +154,16 @@ fn main() -> ExitCode {
         unreachable!("at least one target is opened");
     };
     let mut app = app::App::new(first, read_only, Box::new(clipboard::Pbcopy));
-    let xdg = env::var_os("XDG_CONFIG_HOME").map(std::path::PathBuf::from);
-    let (config, warning) =
-        config::load(config::config_path(xdg.as_deref(), home.as_deref()).as_deref());
     app.apply_config(config, warning);
     for doc in documents {
         app.add_buffer(doc);
     }
-    app.set_root(
-        dir_root
-            .clone()
-            .unwrap_or_else(|| launch_dir.canonicalize().unwrap_or(launch_dir)),
-    );
+    app.set_root(scratch_dir.clone().or_else(|| dir_root.clone()).unwrap_or_else(|| {
+        launch_dir.canonicalize().unwrap_or(launch_dir)
+    }));
+    if scratch_dir.is_some() {
+        app.enable_autosave();
+    }
     let xdg_state = env::var_os("XDG_STATE_HOME").map(std::path::PathBuf::from);
     app.set_recovery_dir(recovery::recovery_dir(
         xdg_state.as_deref(),

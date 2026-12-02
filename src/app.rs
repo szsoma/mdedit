@@ -458,7 +458,6 @@ impl App {
         self.root = root;
     }
 
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn enable_autosave(&mut self) {
         self.autosave = !self.read_only;
     }

@@ -9,6 +9,8 @@ Usage:
                      Open each PATH read-only with live reload
   mdedit --view DIR  Browse DIR read-only, starting in the file picker
   mdedit --view -    Read Markdown from stdin as it arrives (cmd | mdedit --view -)
+  mdedit -s, --scratch
+                     Open the scratch notes folder; notes autosave
   mdedit --recover   List unsaved work from crashed sessions
   mdedit --recover N Reopen entry N from that list
   mdedit -h, --help  Print this help
@@ -28,6 +30,7 @@ and drops extended attributes.";
 pub(crate) enum Launch {
     Help,
     Version,
+    Scratch,
     Edit(Vec<PathBuf>),
     View(Vec<PathBuf>),
     ViewStdin,
@@ -42,6 +45,7 @@ pub(crate) fn parse_args(args: impl IntoIterator<Item = OsString>) -> Result<Lau
     for (flags, launch) in [
         (["--help", "-h"], Launch::Help),
         (["--version", "-V"], Launch::Version),
+        (["--scratch", "-s"], Launch::Scratch),
     ] {
         if flags.iter().any(|f| first == *f) {
             args.next();
@@ -105,6 +109,13 @@ pub(crate) fn parse_args(args: impl IntoIterator<Item = OsString>) -> Result<Lau
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parses_scratch() {
+        assert_eq!(parse_args(["--scratch".into()]), Ok(Launch::Scratch));
+        assert_eq!(parse_args(["-s".into()]), Ok(Launch::Scratch));
+        assert!(parse_args(["-s".into(), "x.md".into()]).is_err());
+    }
 
     #[test]
     fn parses_launch_modes() {
