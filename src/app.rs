@@ -812,6 +812,8 @@ impl App {
             self.step_change(key.code == KeyCode::Char(']'));
         } else if ctrl_char(&key, 'f') {
             self.open_find();
+        } else if matches!(key.code, KeyCode::Tab | KeyCode::BackTab) {
+            self.set_status("Read-only — open without --view to edit", true);
         } else if let Some(intent) = Self::scroll_intent(&key, true) {
             self.queue_scroll(intent);
         }
@@ -1017,6 +1019,14 @@ impl App {
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         let alt = key.modifiers.contains(KeyModifiers::ALT);
         let sup = key.modifiers.contains(KeyModifiers::SUPER);
+        if matches!(key.code, KeyCode::Tab | KeyCode::BackTab) && !ctrl && !alt && !sup {
+            self.indent(if key.code == KeyCode::BackTab {
+                editing::Indent::Out
+            } else {
+                editing::Indent::In
+            });
+            return;
+        }
         if key.code == KeyCode::Enter && key.modifiers.is_empty() {
             self.markdown_enter();
             self.record_group(before);
@@ -1085,6 +1095,23 @@ impl App {
 
     fn delete_to_line_start(&mut self) {
         self.editor.delete_line_by_head();
+    }
+
+    /// Tab / Shift+Tab: indent or outdent the cursor's line or the selected lines.
+    fn indent(&mut self, dir: editing::Indent) {
+        let lines = self.editor.lines().to_vec();
+        let (row, col) = (self.editor.cursor().0, self.editor.cursor().1);
+        let selection = self
+            .editor
+            .selection_range()
+            .map(|((sr, sc), (er, ec))| editing::Selection {
+                start: editing::Position::new(sr, sc),
+                end: editing::Position::new(er, ec),
+            });
+        match editing::indent_edit(&lines, editing::Position::new(row, col), selection, dir) {
+            Some(edit) => self.apply_edit(edit),
+            None => self.set_status("Nothing to outdent", false),
+        }
     }
 
     /// Swap the current line with its neighbour, keeping the cursor on the moved line.
@@ -1738,6 +1765,32 @@ mod tests {
                 .map(|s| s.text.clone())
                 .unwrap_or_default()
         }
+    }
+
+    #[test]
+    fn tab_indents_and_shift_tab_outdents() -> R {
+        let (_g, root) = fixture()?;
+        let mut t = T::new(&root, None, false);
+        t.paste("- a\n- b");
+        t.send(k(KeyCode::Tab));
+        assert_eq!(t.app.source(), "- a\n  - b");
+        assert_eq!(t.app.editor.cursor(), (1, 5));
+        t.send(key(KeyCode::BackTab, KeyModifiers::SHIFT));
+        assert_eq!(t.app.source(), "- a\n- b");
+        t.send(key(KeyCode::BackTab, KeyModifiers::SHIFT));
+        assert_eq!(t.status(), "Nothing to outdent");
+        assert_eq!(t.app.source(), "- a\n- b");
+
+        t.send(k(KeyCode::Tab)).send(ctrl('z'));
+        assert_eq!(t.app.source(), "- a\n- b", "one undo step");
+
+        t.send(ctrl('f')).send(k(KeyCode::Tab)).send(k(KeyCode::Esc));
+        assert_eq!(t.app.source(), "- a\n- b", "Tab in the find prompt switches fields");
+
+        let mut v = T::new(&root, None, true);
+        v.send(k(KeyCode::Tab));
+        assert!(v.status().starts_with("Read-only"), "{}", v.status());
+        Ok(())
     }
 
     #[test]

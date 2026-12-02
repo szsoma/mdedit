@@ -142,6 +142,83 @@ pub(crate) fn word_at(lines: &[String], cursor: Position) -> Option<Selection> {
     })
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Indent {
+    In,
+    Out,
+}
+
+const INDENT: &str = "  ";
+
+/// Indent or outdent the cursor's line, or every line a selection touches.
+/// A selection ending at column 0 of a later line does not touch that line.
+/// `None` means nothing changes (outdenting lines that have no indentation).
+pub(crate) fn indent_edit(
+    lines: &[String],
+    cursor: Position,
+    selection: Option<Selection>,
+    dir: Indent,
+) -> Option<Edit> {
+    let (first, mut last) = match selection {
+        Some(s) => (s.start.row, s.end.row),
+        None => (cursor.row, cursor.row),
+    };
+    if let Some(s) = selection
+        && s.end.row > s.start.row
+        && s.end.col == 0
+    {
+        last -= 1;
+    }
+    if lines.is_empty() || first >= lines.len() {
+        return None;
+    }
+    let last = last.min(lines.len() - 1);
+    let multi = last > first;
+    let mut deltas: Vec<isize> = Vec::with_capacity(last - first + 1);
+    let mut out: Vec<String> = Vec::with_capacity(last - first + 1);
+    for line in &lines[first..=last] {
+        let (new, delta) = match dir {
+            Indent::In if multi && line.is_empty() => (line.clone(), 0),
+            Indent::In => (format!("{INDENT}{line}"), INDENT.len() as isize),
+            Indent::Out => {
+                let n = if line.starts_with('\t') {
+                    1
+                } else {
+                    line.chars().take(INDENT.len()).take_while(|&c| c == ' ').count()
+                };
+                (line.chars().skip(n).collect(), -(n as isize))
+            }
+        };
+        deltas.push(delta);
+        out.push(new);
+    }
+    if deltas.iter().all(|&d| d == 0) {
+        return None;
+    }
+    let shift = |p: Position| {
+        if p.row < first || p.row > last {
+            return p;
+        }
+        let d = deltas[p.row - first];
+        let col = if d >= 0 {
+            p.col + d.unsigned_abs()
+        } else {
+            p.col.saturating_sub(d.unsigned_abs())
+        };
+        Position::new(p.row, col)
+    };
+    Some(Edit {
+        start: Position::new(first, 0),
+        end: Position::new(last, lines[last].chars().count()),
+        text: out.join("\n"),
+        cursor: shift(cursor),
+        selection: selection.map(|s| Selection {
+            start: shift(s.start),
+            end: shift(s.end),
+        }),
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -204,5 +281,52 @@ mod tests {
             Some(Selection { start: Position::new(0, 4), end: Position::new(0, 7) })
         );
         assert_eq!(word_at(&lines("  "), Position::new(0, 1)), None);
+    }
+
+    fn sel(a: (usize, usize), b: (usize, usize)) -> Option<Selection> {
+        Some(Selection { start: Position::new(a.0, a.1), end: Position::new(b.0, b.1) })
+    }
+
+    #[test]
+    fn indents_the_cursor_line() {
+        let l = lines("- a\n- b");
+        let e = indent_edit(&l, Position::new(1, 3), None, Indent::In).unwrap();
+        assert_eq!((e.start, e.end), (Position::new(1, 0), Position::new(1, 3)));
+        assert_eq!(e.text, "  - b");
+        assert_eq!(e.cursor, Position::new(1, 5));
+        assert_eq!(e.selection, None);
+        let e = indent_edit(&lines(""), Position::new(0, 0), None, Indent::In).unwrap();
+        assert_eq!(e.text, "  ", "a single empty line is still indented");
+    }
+
+    #[test]
+    fn outdents_spaces_or_one_tab() {
+        let e = indent_edit(&lines("   x"), Position::new(0, 1), None, Indent::Out).unwrap();
+        assert_eq!(e.text, " x");
+        assert_eq!(e.cursor, Position::new(0, 0), "the cursor never moves before column 0");
+        let e = indent_edit(&lines("\t\tx"), Position::new(0, 2), None, Indent::Out).unwrap();
+        assert_eq!(e.text, "\tx");
+        assert_eq!(e.cursor, Position::new(0, 1));
+        let e = indent_edit(&lines(" é"), Position::new(0, 2), None, Indent::Out).unwrap();
+        assert_eq!((e.text.as_str(), e.cursor), ("é", Position::new(0, 1)));
+        assert_eq!(indent_edit(&lines("x"), Position::new(0, 0), None, Indent::Out), None);
+    }
+
+    #[test]
+    fn indents_every_selected_line() {
+        let l = lines("a\n\nb\nc");
+        let e = indent_edit(&l, Position::new(2, 1), sel((0, 1), (2, 1)), Indent::In).unwrap();
+        assert_eq!((e.start, e.end), (Position::new(0, 0), Position::new(2, 1)));
+        assert_eq!(e.text, "  a\n\n  b", "blank lines in a multi-line selection are skipped");
+        assert_eq!(e.selection, sel((0, 3), (2, 3)));
+
+        let e = indent_edit(&l, Position::new(2, 0), sel((0, 0), (2, 0)), Indent::In).unwrap();
+        assert_eq!(e.end, Position::new(1, 0), "a selection ending at column 0 leaves that line alone");
+        assert_eq!(e.text, "  a\n");
+        assert_eq!(e.selection, sel((0, 2), (2, 0)));
+
+        let l = lines("  a\nb");
+        let e = indent_edit(&l, Position::new(1, 1), sel((0, 0), (1, 1)), Indent::Out).unwrap();
+        assert_eq!(e.text, "a\nb", "lines with nothing to remove are left alone");
     }
 }
