@@ -987,7 +987,11 @@ impl App {
         } else if key.code == KeyCode::F(4) || ctrl_char(key, 'b') {
             self.open_files();
         } else if ctrl_char(key, 'd') {
-            self.pending_prefix = true;
+            if source_focus {
+                self.pending_prefix = true;
+            } else {
+                self.set_status("Focus the source to edit — F6 switches focus", false);
+            }
         } else if ctrl_char(key, 'g') || key.code == KeyCode::F(1) {
             self.prompt = Some(Prompt::Help);
         } else if ctrl_char(key, 'f') {
@@ -3094,6 +3098,20 @@ mod tests {
         v.send(ctrl('d'));
         assert_eq!(v.status(), "Read-only — open without --view to edit");
         assert_eq!(v.app.source(), "text");
+        Ok(())
+    }
+
+    #[test]
+    fn formatting_prefix_needs_source_focus() -> R {
+        let (_g, root) = fixture()?;
+        let mut t = T::new(&root, None, false);
+        t.paste("hello");
+        t.send(ctrl('p'));
+        t.send(ctrl('p'));
+        assert_eq!(t.app.layout(), Layout::Preview);
+        t.send(ctrl('d')).send(k(KeyCode::Char('b')));
+        assert_eq!(t.app.source(), "hello");
+        assert_eq!(t.status(), "Focus the source to edit — F6 switches focus");
         Ok(())
     }
 }

@@ -290,10 +290,20 @@ pub(crate) fn format_edit(
     let b = to_offset(lines, end);
     let inner = &source[a..b];
     let (open, close) = delimiters(format);
-    let can_unwrap = format != Format::Link
+    let mut can_unwrap = format != Format::Link
         && a >= open.len()
         && source.get(a - open.len()..a) == Some(open)
         && source.get(b..b + close.len()) == Some(close);
+    if can_unwrap && matches!(format, Format::Italic | Format::Bold) {
+        // A run of 1 `*` is italic, 2 bold, 3 both: only the matching command unwraps.
+        let before = source[..a].chars().rev().take_while(|&c| c == '*').count();
+        let after = source[b..].chars().take_while(|&c| c == '*').count();
+        let run = before.min(after);
+        can_unwrap = match format {
+            Format::Italic => run == 1 || run == 3,
+            _ => run == 2 || run == 3,
+        };
+    }
 
     let (edit_start, edit_end, text, cursor_off) = if can_unwrap {
         (
@@ -534,5 +544,20 @@ mod tests {
         assert_eq!(e.text, "~~ne\ntw~~");
         assert_eq!(e.start, Position::new(0, 1));
         assert_eq!(e.end, Position::new(1, 2));
+    }
+
+    #[test]
+    fn emphasis_runs_are_distinguished() {
+        let apply = |src: &str, col: usize, f: Format| {
+            let l = lines(src);
+            let e = format_edit(&l, None, Position::new(0, col), f).unwrap();
+            let o = to_offset(&l, e.start);
+            let q = to_offset(&l, e.end);
+            format!("{}{}{}", &src[..o], e.text, &src[q..])
+        };
+        assert_eq!(apply("**hello**", 4, Format::Italic), "***hello***");
+        assert_eq!(apply("*hello*", 3, Format::Bold), "***hello***");
+        assert_eq!(apply("***hello***", 5, Format::Italic), "**hello**");
+        assert_eq!(apply("***hello***", 5, Format::Bold), "*hello*");
     }
 }
