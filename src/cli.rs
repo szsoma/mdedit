@@ -10,7 +10,7 @@ Usage:
   mdedit --view DIR  Browse DIR read-only, starting in the file picker
   mdedit --view -    Read Markdown from stdin as it arrives (cmd | mdedit --view -)
   mdedit -s, --scratch
-                     Open the scratch notes folder; notes autosave
+                     Open the scratch notes folder with autosave
   mdedit --recover   List unsaved work from crashed sessions
   mdedit --recover N Reopen entry N from that list
   mdedit -h, --help  Print this help
@@ -18,7 +18,7 @@ Usage:
 
 Keys: Ctrl+S save, F2/Ctrl+O save as, F3/Ctrl+P layout, F6/Ctrl+T focus,
       Ctrl+N navigate, Ctrl+B files, Ctrl+F find/replace, Ctrl+D format,
-      Ctrl+W/U/K edit text, Ctrl+↑/↓ move lines, Ctrl+L reload,
+      Ctrl+W/U/K edit text, Ctrl+↑/↓ move lines, Tab indent, Ctrl+L reload,
       Ctrl+Q quit, Ctrl+G help.
 
 Config: ~/.config/mdedit/config.toml (or $XDG_CONFIG_HOME/mdedit/config.toml).
